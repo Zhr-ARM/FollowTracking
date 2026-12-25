@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YOLO + NanoTrack · mozi</title>
+<style>
+:root{color-scheme:dark;font:15px system-ui,sans-serif}
+body{margin:0;background:#12171b;color:#e8efef}
+main{max-width:1100px;margin:auto;padding:18px}
+h1{font-size:21px;margin:0 0 16px}
+.grid{display:grid;grid-template-columns:2fr 1fr;gap:16px;align-items:start}
+section{background:#20282d;border-radius:8px;overflow:hidden}
+header,p{margin:0;padding:10px 12px}
+header{font-weight:650} p{color:#c6d4d9;font-variant-numeric:tabular-nums;line-height:1.5}
+canvas{display:block;width:100%;height:auto;background:#0c0f11}
+@media(max-width:750px){.grid{grid-template-columns:1fr}}
+</style>
+<main>
+<h1>YOLO + NanoTrack · mozi</h1>
+<div class="grid">
+<section><header>实时跟踪 · 目标 #1</header><canvas id="live" width="640" height="480"></canvas><p id="live-info">等待相机</p></section>
+<section><header>最近一次 YOLO 检测</header><canvas id="yolo" width="640" height="480"></canvas><p id="yolo-info">等待检测</p></section>
+</div>
+</main>
+<script>
+const eventText = {waiting:"等待 YOLO", "yolo-acquire":"YOLO 锁定或找回", "yolo-correct":"YOLO 校正",
+ "yolo-confirm":"YOLO 确认", "yolo-miss":"YOLO 未确认目标", "nano-lost":"NanoTrack 丢失",
+ "yolo-stale":"检测结果已过期", "catch-up-miss":"历史框未能跟到当前帧", "keep-nano":"保留 NanoTrack"};
+function drawBox(ctx, b, text, s, color) {
+    const [x1,y1,x2,y2] = b.map(n => n*s);
+    ctx.lineWidth = 2; ctx.strokeStyle = color;
+    ctx.strokeRect(x1,y1,x2-x1,y2-y1);
+    ctx.font = "bold 14px system-ui";
+    const y = Math.max(y1-19, 0);
+    const w = ctx.measureText(text).width+10;
+    ctx.fillStyle = color; ctx.fillRect(x1,y,w,19);
+    ctx.fillStyle = "#101515";ctx.fillText(text,x1+5,y+14);
+}
+function watch(id, delay, paint) {
+    const canvas = document.getElementById(id);
+    const text = document.getElementById(id + "-info");
+    const ctx = canvas.getContext("2d");
+    let last;
+    async function tick() {
+        try {
+            const response = await fetch("/" + id + ".jpg");
+            if (response.ok) {
+                const meta = JSON.parse(response.headers.get("X-Tracking"));
+                const data = await response.blob();
+                if (last !== meta.frame) {
+                    const bitmap = await createImageBitmap(data);
+                    if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+                        canvas.width = bitmap.width; canvas.height = bitmap.height;
+                    }
+                    ctx.drawImage(bitmap,0,0);bitmap.close();
+                    paint(ctx, meta, canvas.width / meta.size[0], text);
+                    last = meta.frame;
+                }
+            }
+        } catch (_) { text.textContent = "连接暂时中断，正在重试"; }
+        setTimeout(tick, delay);
+    }
+    tick();
+}
+watch("live", 65, (ctx,m,scale,text) => {
+    if (m.box) drawBox(ctx,m.box,"#"+m.target,scale,"#53e4a7");
+    const state = {waiting:"等待检测", lost:"目标丢失", tracking:"跟踪中"};
+    text.textContent = [
+        state[m.status], m.fps == null ? null : "跟踪循环 " + m.fps + " FPS",
+        m.yolo_fps == null ? null : "YOLO " + m.yolo_fps + " FPS",
+        m.track_ms == null ? null : "NanoTrack " + m.track_ms + " ms",
+        eventText[m.event] || m.event,
+        "帧 " + m.frame,
+    ].filter(Boolean).join(" · ");
+});
+watch("yolo", 500, (ctx,m,scale,text) => {
+    for (const [id,x1,y1,x2,y2,score] of m.boxes)
+        drawBox(ctx,[x1,y1,x2,y2],"#"+id+" "+score.toFixed(2),scale,id===1?"#53e4a7":"#ffbf62");
+    text.textContent = "检测帧 " + m.frame + " · " + m.ms + " ms · " + m.boxes.length + " 人";
+});
+</script>
+

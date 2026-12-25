@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mozi · 跟随控制实验</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#091018;color:#e8f0f7;font:14px/1.5 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1450px,95%);margin:20px auto}h1,h2,p{margin:0}h1{font-size:21px}h2{font-size:15px}
+header,nav,.line,label,.legend{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header{margin-bottom:16px}a{color:#83ddce;text-decoration:none}header a,.line small,nav button:last-child{margin-left:auto}
+small,.note,summary{color:#a4b7ca;font-size:13px}header small{padding:4px 10px;color:#80e6ce;background:#11312e;border-radius:6px}
+button,select{background:#182939;color:#cee0ee;border:1px solid #34465b;padding:7px 13px;border-radius:7px;cursor:pointer;font:inherit}
+button:hover,select:hover,button[aria-pressed=true]{border-color:#70d9c6;color:#92eacf}nav{margin-bottom:15px}
+.layout{display:grid;grid-template-columns:minmax(240px,294px) minmax(0,1fr);gap:14px;align-items:start}
+article,aside{border:1px solid #283744;border-radius:13px;background:#101b26;padding:16px 19px;min-width:0}
+aside h2{margin:14px 0 6px;border-top:1px solid #26394a;padding-top:12px}aside h2:first-child{margin-top:0;border:none;padding-top:0}
+label{color:#c6d6e4;font-size:13px;justify-content:space-between;margin-top:8px;gap:2px}
+output{color:#7de5cd;font:14px ui-monospace,monospace}input{width:100%;accent-color:#5acbb5;margin:2px 0;height:14px;cursor:pointer}
+section{display:grid;gap:14px;min-width:0}.legend{margin:7px 0 0;font-size:13px;gap:20px}
+i{display:inline-block;width:14px;height:3px;vertical-align:middle;margin-right:7px;border-radius:3px}
+svg{width:100%;display:block;overflow:visible}svg text{fill:#9fb1c4;font-size:12px}
+#chart{min-width:550px}.scroll{overflow:auto}table{width:100%;white-space:nowrap;border-collapse:collapse}
+th,td{padding:9px;text-align:right;border-bottom:1px solid #273745}th{font-size:13px;font-weight:400;color:#a9b9cb}
+th:first-child,td:first-child{text-align:left}tr:last-child td{border:0}tbody tr:last-child{background:#122c30;color:#a7f9e6}
+summary{cursor:pointer;margin-top:10px}.note{line-height:1.8;margin-top:10px}.note b{color:#d5e8fc}
+#msg{color:#ffcc8e}#readout{font:13px ui-monospace,monospace;color:#bed1e5;margin:4px 0 0;min-height:20px}
+@media(max-width:840px){.layout{grid-template-columns:1fr}aside>div{display:grid;grid-template-columns:1fr 1fr;gap:0 20px}aside h2{grid-column:1/-1}article,aside{padding:12px}nav button:last-child{margin-left:0}.line small{margin-left:0}}
+</style>
+<main>
+<header><h1>Mozi / 跟随控制实验</h1><small>离线仿真 · 不发送指令</small><a href="/">返回视觉预览</a></header>
+<nav id="presets"><strong>场景</strong>
+<button data-case="base" aria-pressed="true">静止目标</button><button data-case="edge">临界抖动</button>
+<button data-case="late">高延迟</button><button data-case="walk">目标横移</button><button id="reset">恢复默认</button></nav>
+<div class="layout">
+<aside><div id="sliders"></div><p class="note">调整只影响本页。实机默认关闭积分，参数集中在 <b>control.py</b>。</p></aside>
+<section>
+<article>
+<div class="line"><h2>闭环响应</h2><small>12 秒 · 10 Hz · 同一噪声序列</small></div>
+<div id="legend" class="legend"></div>
+<div class="scroll"><div id="chart"></div></div>
+<div id="readout">在曲线上移动鼠标查看读数</div>
+<p id="msg" role="status"></p>
+</article>
+<article>
+<div class="line"><h2>响应对比</h2><small>横移场景不计算静态调节时间与超调</small></div>
+<div class="scroll"><table><thead><tr><th>控制方法</th><th>调节时间</th><th>超调</th><th>反向次数</th><th>末段误差</th><th>启停切换</th><th>最大指令跳变</th></tr></thead><tbody id="metrics"></tbody></table></div>
+<details><summary>如何理解这些数字</summary>
+<p class="note">调节时间取水平误差进入 ±0.10 后持续到实验结束的最早时刻，至少连续 1 秒。超调取越过画面中心的最大反侧误差。反向次数统计非零转向指令换向，末段误差是最后 1 秒的平均绝对水平误差。启停切换统计停止与运动之间的切换，最大指令跳变取相邻时间点两个指令分量变化绝对值中的最大值。</p>
+<p class="note">橙线复现旧版单阈值固定速度建议，不含实机脉冲等待。紫线使用滞回、P 和限速，绿线再加入 D 与可选积分。三组都用延时观测和简化的速度估计。转向响应系数把转向指令映射为画面偏差变化率，前进使框高增加。横移速度为正弦运动的峰值。绿色阴影分别为水平启动阈值内和框高滞回区。视觉噪声以归一化水平误差的标准差表示。</p></details>
+</article>
+<p class="note">本页使用假设的一阶惯性模型。仿真不运行目标检测、完整 KF、步态、ToF 和实机保护逻辑，无法直接推算 Mozi 的真实制动距离。</p>
+</section></div>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const names={error:'初始水平偏差',height:'初始框高占比',vision:'视觉延迟 / ms',delay:'指令延迟 / ms',tau:'惯性时间常数 / ms',noise:'视觉噪声 σ',speed:'横移峰值 / 秒',response:'转向响应系数',kp:'转向 Kp',kd:'阻尼 Kd',ki:'积分 Ki',kh:'前进比例 Kh'};
+const groups={error:'目标',vision:'延迟与运动',kp:'控制增益'};
+const presets={base:{},edge:{error:.06,height:.60,noise:.02},late:{delay:300,vision:300},walk:{speed:.2}};
+const keys=['old','p','tuned'],colors=['#f7aa60','#ad9bff','#52e5c7'];
+const fmt=v=>v==null?'—':Number(v).toFixed(3);
+const badge=(i,n)=>'<i style="background:'+colors[i]+'"></i>'+n;
+let fields,ver=0,timer;
+function inputs(){
+ $('sliders').innerHTML=Object.entries(fields).map(([k,[v,lo,hi,step]])=>
+  (groups[k]?'<h2>'+groups[k]+'</h2>':'')+'<label>'+names[k]+'<output id="v_'+k+'">'+v+'</output>'+
+  '<input type="range" id="'+k+'" min="'+lo+'" max="'+hi+'" step="'+step+'" value="'+v+'"></label>').join('');
+}
+function draw(data){
+ const methods=['固定速度','滞回 + P',Number($('ki').value)?'自调 PID':Number($('kd').value)?'滞回 + PD':'自调 P'];
+ $('legend').innerHTML=methods.map((n,i)=>'<span>'+badge(i,n)+'</span>').join('');
+ const rows=keys.map(k=>data[k].rows);
+ const range=Math.max(.16,...rows.flatMap(r=>r.map(a=>Math.abs(a[1]))))*1.05;
+ const charts=[['水平误差 · 左正右负',-range,range,[-.1,.1]],['框高占比',0,1,[.52,.60]],['转向指令 vtheta',-.34,.34],['前进指令 vx',0,.14]];
+ const X=t=>62+t*63;
+ let svg='<svg viewBox="0 0 842 475" role="img" aria-label="三种跟随控制方法的四组响应曲线">';
+ charts.forEach(([name,lo,hi,zone],j)=>{
+  const top=24+113*j, Y=v=>top+80*(hi-v)/(hi-lo);
+  svg+='<text x="62" y="'+(top-7)+'" style="fill:#deebf8">'+name+'</text>';
+  if(zone)svg+='<rect x="62" width="756" y="'+Y(zone[1])+'" height="'+(Y(zone[0])-Y(zone[1]))+'" fill="#245048" opacity=".56"/>';
+  for(const y of [lo,(lo+hi)/2,hi]){
+   svg+='<path stroke="#344655" d="M62 '+Y(y)+'h756"/><text x="54" y="'+(Y(y)+4)+'" text-anchor="end">'+y.toFixed(2)+'</text>';
+  }
+  for(let t=0;t<=12;t+=2){
+   svg+='<path stroke="#2b3c4a" d="M'+X(t)+' '+top+'v80"/>';
+   if(j===3)svg+='<text x="'+X(t)+'" y="465" text-anchor="middle">'+t+'s</text>';
+  }
+  rows.forEach((line,i)=>{
+   let path=line.map((a,k)=>(k?(j>1?'H':'L'):'M')+X(a[0])+(k&&j>1?'V':' ')+Y(a[j+1]).toFixed(2)).join('');
+   svg+='<path d="'+path+'" fill="none" stroke="'+colors[i]+'" stroke-width="1.9" stroke-linejoin="round"/>';
+  });
+ });
+ $('chart').innerHTML=svg+'<path id="cursor" stroke="#c2d3e4" stroke-dasharray="4 4" opacity="0" d="M0 20V444"/></svg>';
+ const chart=$('chart').firstChild;
+ chart.onpointermove=ev=>{
+  let b=chart.getBoundingClientRect(),i=Math.max(0,Math.min(120,Math.round(((ev.clientX-b.left)*842/b.width-62)/6.3)));
+  $('cursor').setAttribute('transform','translate('+X(i/10)+' 0)');$('cursor').setAttribute('opacity','.7');
+  $('readout').textContent=(i/10).toFixed(1)+' s  ·  '+methods[2]+'   '+rows[2][i].slice(1).map((v,k)=>['误差 ','框高 ','转向 ','前进 '][k]+fmt(v)).join('   ');
+ };
+ $('readout').textContent='在曲线上移动鼠标查看读数';
+ $('metrics').innerHTML=keys.map((k,i)=>{
+  const m=data[k].metrics;
+  const settle=m.settle==null?(+$('speed').value?'—':'未稳定'):m.settle.toFixed(1)+' s';
+  return '<tr>'+[badge(i,methods[i]),settle,fmt(m.overshoot),m.reversals,fmt(m.residual),m.switches,fmt(m.peak)].map(c=>'<td>'+c+'</td>').join('')+'</tr>';
+ }).join('');
+}
+async function refresh(){
+ const version=++ver, q=new URLSearchParams();
+ if(fields)for(const k of Object.keys(fields))q.set(k,$(k).value);
+ try{
+  const res=await fetch('/sim/data?'+q,{cache:'no-store'});
+  if(!res.ok)throw Error();
+  const data=await res.json();if(version!==ver)return;
+  if(!fields){fields=data.fields;inputs()}
+  draw(data);$('msg').textContent='';
+ }catch{if(version===ver)$('msg').textContent='计算失败，请检查本地服务后重试。'}
+}
+$('sliders').oninput=e=>{
+ $('v_'+e.target.id).textContent=e.target.value;
+ clearTimeout(timer);ver++;
+ document.querySelectorAll('[data-case]').forEach(b=>b.setAttribute('aria-pressed','false'));
+ timer=setTimeout(refresh,70);
+};
+$('presets').onclick=e=>{
+ if(!fields||e.target.tagName!=='BUTTON')return;
+ const key=e.target.dataset.case||'base';
+ for(const [k,[v]] of Object.entries(fields)){
+  $(k).value=presets[key][k]??v;$('v_'+k).textContent=$(k).value
+ }
+ document.querySelectorAll('[data-case]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.case===key)));
+ clearTimeout(timer);refresh();
+};
+refresh();
+</script>
+</html>
