@@ -30,7 +30,7 @@ header{padding-bottom:16px}#conn{padding:6px 11px;border-radius:6px;font-size:13
 .bar{height:7px;position:relative;background:#303e50;border-radius:3px;margin:10px 0 7px}
 #zone{position:absolute;left:47%;width:6%;height:100%;background:#52daaf}
 #slider{height:15px;position:absolute;width:4px;border-radius:3px;background:#f9fbfd;top:-4px;transform:translateX(-50%)}
-#dist{background:linear-gradient(to right,#3c4754 12%,#417aba 12% 60%,#3bad91 60% 78%,#ae6951 78%);margin-bottom:0}
+#dist{background:linear-gradient(to right,#417aba 0% 60%,#3bad91 60% 78%,#ae6951 78%);margin-bottom:0}
 #heightPin{position:absolute;top:-4px;height:15px;width:4px;background:#fff;transform:translateX(-50%);border-radius:2px}
 pre{margin:9px 0;padding:10px 13px;background:#080f16;color:#cee3f7;border-radius:6px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.65 ui-monospace,Consolas,monospace}
 #route{color:#74e3c8}#sent{overflow-wrap:anywhere;line-height:1.6}.fine{line-height:1.7}
@@ -69,17 +69,17 @@ input[type=range]{accent-color:#68daba;width:100%}#heightLine{margin-top:12px}
 <div class="foot"><span id="yInfo">等待首帧</span><span id="yTime"></span></div></article>
 <article style="--color:#65acff"><div class="row"><h2>NanoTrack 追踪</h2><span class="rate" id="tRate">—</span></div>
 <div class="frame"><canvas id="live"></canvas><span id="tWait">等待图像</span></div>
-<div class="foot"><span id="tInfo">等待挥手</span><span id="tTime"></span></div></article>
+<div class="foot"><span id="tInfo">等待目标</span><span id="tTime"></span></div></article>
 <article style="--color:#50f3a0"><div class="row"><h2>卡尔曼输出</h2><span class="rate" id="kRate">—</span></div>
 <div class="frame"><canvas id="kalman" aria-label="黑底卡尔曼输出框"></canvas></div>
-<div class="foot"><span id="state">等待挥手</span><span id="position"></span></div></article>
+<div class="foot"><span id="state">等待目标</span><span id="position"></span></div></article>
 <article id="controls">
 <h2 style="--color:#78dbc9">模拟目标框</h2>
 <div class="fine">拖动目标框或滑块，观察上方的方向和请求参数。这里只模拟视觉输入，不访问摄像头和机器人。</div>
 <div><label class="slide" for="x">目标中心位置 <b id="xVal"></b></label><input id="x" type="range" min="8" max="92" value="32"></div>
 <div><label class="slide" for="h">目标框高度 <b id="hVal"></b></label><input id="h" type="range" min="5" max="95" value="48"></div>
 <div class="presets"><button data-point="32,48">偏左</button><button data-point="50,48">居中偏远</button><button data-point="68,48">偏右</button><button data-point="50,68">保持距离</button><button data-point="32,83">过近</button><button id="loss">模拟丢失</button></div>
-<div class="fine">框高低于 12% 时停止。居中时框高 ≤52% 启动，达到 60% 停下。框高达到 78% 禁止移动。这里逐次演示首条指令，连续响应见闭环仿真。</div>
+<div class="fine">居中时框高 ≤52% 启动，达到 60% 停下。框高达到 78% 禁止移动。这里逐次演示首条指令，连续响应见闭环仿真。</div>
 </article>
 </section>
 <footer><span>终端跳帧 <strong id="skips">—</strong></span><span>终端写出 <strong id="written">—</strong></span><span>输出序号 <strong id="seq">—</strong></span><span>间隔 P95 <strong id="p95">—</strong></span><span>有效预测 <strong id="kf">—</strong></span><span>观测帧号 <strong id="num">—</strong></span><span>帧间隔 <strong id="gap">—</strong></span><span>观测已过 <strong id="age">—</strong></span><span>外推上限 <strong id="limit">—</strong></span><a href="/classic">原双画面</a></footer>
@@ -92,7 +92,7 @@ const layer=$('kalman'),ctx=layer.getContext('2d');
 let seen=0,connected=false,epoch=0,dim='';
 const sources={yolo:{},live:{}};
 
-const hint={waiting:'请举手左右挥动',lost:'目标丢失',uncertain:'等待确认',unconfirmed:'观测无效',expired:'观测超时',tracking:'已锁定',warmup:'正在估计速度',predicted:'预测中',out_of_bounds:'超出画面'};
+const hint={waiting:'等待目标',lost:'目标丢失',expired:'观测超时',tracking:'已锁定',predicted:'预测中'};
 function sizeFor(c,w,h){
  const scale=960/Math.max(w,h),x=Math.round(w*scale),y=Math.round(h*scale);
  if(c.width!==x||c.height!==y){c.width=x;c.height=y}
@@ -220,7 +220,7 @@ function receive(s){
  const source={coast:'短时外推',held:'保持位置',observed:'观测框',edge:'边界限幅'}[s.box_source];
  const label=source?source+' · '+ms(s.box_age_ms)+' · '+(hint[s.state]||s.state):(hint[s.state]||s.state);
  put('state',demo?(s.valid?'模拟目标':'模拟丢失'):label);
- $('state').style.color=source?'#f4c575':'';
+ $('state').style.color=!s.valid&&source?'#f4c575':'';
  put('position',visible?'中心 ('+Math.round(s.cx)+', '+Math.round(s.cy)+')':'');
  put('seq',String(s.seq));put('age',ms(s.age_ms));
  put('written',s.write_hz==null?'—':s.write_hz.toFixed(1)+' Hz');

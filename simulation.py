@@ -51,7 +51,7 @@ def run(p, gains):
             if abs(x) > 1:
                 u = c.reset() if c else STOP
             else:
-                u = c.step(x,r,rate,t,i) if c else baseline(x,r)
+                u = c.step(x,r,rate,t) if c else baseline(x,r)
         commands.append(u)
         rows.append([round(a,5) for a in (t, e, h, *u)])
         vx, w = commands[i-act] if i >= act else STOP

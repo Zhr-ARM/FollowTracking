@@ -55,88 +55,28 @@ class Observation:
     feature: object
 
 
-@dataclass
-class Identity:
-    box: tuple
-    feature: object
-    missed: int = 0
+def match_target(observations, target, hint, shape):
+    """只匹配已选中的人。丢框后允许凭外观从画面其他位置找回。"""
+    if target is None:
+        return min(observations, key=lambda o: (o.box[0], -o.score), default=None)
 
-
-class People:
-    """ID 1 stays reserved for the original target even while it is absent."""
-
-    def __init__(self):
-        self.items = {}
-        self.next_id = 1
-
-    def update(self, observations, shape, target_hint=None):
-        diagonal = hypot(shape[0], shape[1])
-        assigned, used = {}, set()
-        if 1 in self.items:
-            target = self.items[1]
-            ref = target_hint or target.box
-            candidates = []
-            for i, obs in enumerate(observations):
-                overlap = box_iou(ref, obs.box)
-                distance = center_distance(ref, obs.box, diagonal)
-                look = appearance_distance(target.feature, obs.feature)
-                if target_hint is not None:
-                    valid = (overlap >= .10 or distance < .075) and (look < .68 or overlap > .58)
-                elif target.missed < 2:
-                    valid = look < .47 and (overlap >= .10 or distance < .12)
-                else:
-                    valid = look < .30
-                if valid:
-                    score = (1 - look) * (.80 if target.missed >= 2 and target_hint is None else .45)
-                    candidates.append((score + .55 * overlap - .4 * distance, i, look))
-            ranked = sorted(candidates, reverse=True)
-            if ranked:
-                best, i, look = ranked[0]
-                separated = len(ranked) == 1 or best - ranked[1][0] >= .065
-                if separated or (target_hint is not None and box_iou(ref, observations[i].box) >= .55):
-                    assigned[1] = i
-                    used.add(i)
-
-        pairs = []
-        for number, identity in self.items.items():
-            if number == 1:
-                continue
-            for i, obs in enumerate(observations):
-                if i in used:
-                    continue
-                overlap = box_iou(identity.box, obs.box)
-                distance = center_distance(identity.box, obs.box, diagonal)
-                look = appearance_distance(identity.feature, obs.feature)
-                if (overlap > .12 or distance < .10) and look < .63:
-                    pairs.append((overlap - distance + .35 * (1 - look), number, i))
-        for _, number, i in sorted(pairs, reverse=True):
-            if number not in assigned and i not in used:
-                assigned[number] = i
-                used.add(i)
-
-        for number, identity in list(self.items.items()):
-            if number in assigned:
-                obs = observations[assigned[number]]
-                look = appearance_distance(identity.feature, obs.feature)
-                if identity.feature is None:
-                    identity.feature = obs.feature
-                elif obs.feature is not None and look < .32:
-                    identity.feature = .88 * identity.feature + .12 * obs.feature
-                identity.box, identity.missed = obs.box, 0
-            else:
-                identity.missed += 1
-                if number != 1 and identity.missed > 5:
-                    del self.items[number]
-
-        new = sorted((i for i in range(len(observations)) if i not in used),
-                     key=lambda i: (observations[i].box[0], -observations[i].score))
-        for i in new:
-            obs = observations[i]
-            number = self.next_id
-            self.next_id += 1
-            assigned[number] = i
-            self.items[number] = Identity(obs.box, obs.feature)
-        return {number: observations[i] for number, i in sorted(assigned.items())}
+    ref = hint or target.box
+    diagonal = hypot(*shape[:2])
+    candidates = []
+    for obs in observations:
+        overlap = box_iou(ref, obs.box)
+        distance = center_distance(ref, obs.box, diagonal)
+        look = appearance_distance(target.feature, obs.feature)
+        nearby = overlap >= .10 or distance < (.075 if hint else .12)
+        if look < .30 or (nearby and look < (.68 if hint else .47)):
+            candidates.append((.8 * (1 - look) + .55 * overlap - .4 * distance, obs))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    score, best = candidates[0]
+    if len(candidates) > 1 and score - candidates[1][0] < .065 and box_iou(ref, best.box) < .55:
+        return None
+    return best
 
 
 def warp_box(corrected, anchor, now, shape):

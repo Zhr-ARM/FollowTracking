@@ -24,8 +24,8 @@ canvas{display:block;width:100%;height:auto;background:#0c0f11}
 </main>
 <script>
 const eventText = {waiting:"等待 YOLO", "yolo-acquire":"YOLO 锁定或找回", "yolo-correct":"YOLO 校正",
- "yolo-confirm":"YOLO 确认", "yolo-miss":"YOLO 未确认目标", "nano-lost":"NanoTrack 丢失",
- "yolo-stale":"检测结果已过期", "catch-up-miss":"历史框未能跟到当前帧", "keep-nano":"保留 NanoTrack"};
+ "yolo-confirm":"YOLO 确认", "yolo-miss":"YOLO 未确认目标",
+ "catch-up-miss":"历史框未能跟到当前帧", "keep-nano":"保留 NanoTrack"};
 function drawBox(ctx, b, text, s, color) {
     const [x1,y1,x2,y2] = b.map(n => n*s);
     ctx.lineWidth = 2; ctx.strokeStyle = color;
@@ -75,7 +75,7 @@ watch("live", 65, (ctx,m,scale,text) => {
 });
 watch("yolo", 500, (ctx,m,scale,text) => {
     for (const [id,x1,y1,x2,y2,score] of m.boxes)
-        drawBox(ctx,[x1,y1,x2,y2],"#"+id+" "+score.toFixed(2),scale,id===1?"#53e4a7":"#ffbf62");
+        drawBox(ctx,[x1,y1,x2,y2],(id===1?"#1 ":"")+score.toFixed(2),scale,id===1?"#53e4a7":"#ffbf62");
     text.textContent = "检测帧 " + m.frame + " · " + m.ms + " ms · " + m.boxes.length + " 人";
 });
 </script>

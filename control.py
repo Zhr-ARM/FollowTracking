@@ -29,33 +29,32 @@ class Controller:
     def reset(self):
         self.last = STOP
         self.integral = 0.
-        self.frame = self.time = None
+        self.time = None
         return STOP
 
-    def step(self, error, height, rate, now, frame):
-        """预测可更新同一运动轴；启动、换轴仍需新真实帧。"""
+    def step(self, error, height, rate, now):
         if (not all(map(isfinite, (error, height, rate, now))) or
-                abs(error) > 1 or not .12 <= height < TOO_CLOSE):
+                abs(error) > 1 or not 0 < height < TOO_CLOSE):
             return self.reset()
         if self.time is not None and now < self.time:
             return self.reset()
         v, w = self.last
         turn = abs(error) > TURN_OFF if w else abs(error) >= TURN_ON
         go = height < GO_OFF if v else height <= GO_ON
-        braking = (w != 0 and (not turn or error*w*YAW_SIGN <= 0)) or (v != 0 and (turn or not go))
-        repeated = frame == self.frame and self.frame is not None
         dt = PERIOD if self.time is None else min(tm.CONTROL_MAX_DT, now-self.time)
         if self.last == STOP:
             dt = min(dt, PERIOD)
-        self.time, self.frame = now, frame
+        self.time = now
         g = self.gains
-        if braking or not (turn or go) or (repeated and self.last == STOP):
+        if not (turn or go):
             self.integral = 0.
             self.last = STOP
         elif turn:
             p = g.kp * error
             d = max(-abs(p)*.65, min(abs(p)*.65, g.kd*rate))
-            if g.ki and not repeated and abs(p+d+self.integral) < MAX_W:
+            if w * error * YAW_SIGN < 0:
+                self.integral = 0.
+            if g.ki and abs(p+d+self.integral) < MAX_W:
                 self.integral = max(-.04, min(.04, self.integral+g.ki*error*dt))
             target = YAW_SIGN * copysign(min(MAX_W, abs(p+d+self.integral)), error)
             self.last = (0., ramp(w, target, ACC_W*dt))

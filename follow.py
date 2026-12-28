@@ -14,21 +14,20 @@ import sys
 import threading
 import time
 
-import motion as motion
+import main_predict as vision
+import motion
 import src.timing as tm
 from control import Controller
 
 clock=time.monotonic
 BOX_TIMEOUT = tm.BOX_TIMEOUT  # 从最后一次可靠观测计时。只影响输出框，不延长控制有效期。
 HERE = Path(__file__).resolve().parent
-MODELS = HERE / 'models'
-if not MODELS.is_dir() and (HERE.parent/'models').is_dir():
-    MODELS = HERE.parent / 'models'
 
 def display_box(result, anchor, now, horizon):
     """补帧不回写 KF，不更改 valid。外推到上限后只保留最后位置。"""
     if result['valid']:
-        return result['pred_box'], 'kf', result['age_ms']
+        source = 'kf' if result['state'] == 'predicted' else 'observed'
+        return result['pred_box'], source, result['age_ms']
     if anchor is None:
         return None, 'none', None
     stamp, box, velocity = anchor
@@ -36,9 +35,8 @@ def display_box(result, anchor, now, horizon):
     if not 0 <= age < BOX_TIMEOUT:
         return None, 'none', None
     age_ms = round(age*1000, 1)
-    current = stamp == result.get('read_mono_s')
     if not velocity:
-        return list(box), 'observed' if current and age <= horizon else 'held', age_ms
+        return list(box), 'held', age_ms
     # 每次都从最后一份 KF 状态按时间计算，避免多次积分和虚假更新。
     cx, cy, w, h = (x + v*min(age, horizon) for x, v in velocity)
     width, height = result['size']
@@ -63,29 +61,26 @@ def estimate(sample, now, horizon):
                   age_ms=round(1000*age, 1), gap_ms=gap, processing_ms=obs['processing_ms'],
                   read_ms=obs.get('read_ms'), track_ms=obs.get('track_ms'),
                   raw_box=raw, box=box, pred_box=None, pred_cx=None)
-    if not obs['valid'] or obs['state'] != 'tracking' or obs['target_id'] != 1 or not box:
-        if result['state'] == 'tracking':
-            result['state'] = 'unconfirmed'
+    if not obs['valid'] or obs['target_id'] != 1 or not box or not raw:
         return result
-    result['cx'] = (box[0]+box[2])/2
-    if not 0 <= age <= horizon:
+    if not 0 <= age < tm.OBS_MAX_AGE:
         result['state'] = 'expired'
         return result
-    if not motion:
-        result['state'] = 'warmup'
-        return result
-    cx, cy, w, h = (x+v*age for x, v in motion)
-    p = (cx-w/2, cy-h/2, cx+w/2, cy+h/2)
-    if (not all(map(math.isfinite, p)) or w < 1 or h < 1
-            or not 0 <= p[0] < p[2] <= size[0] or not 0 <= p[1] < p[3] <= size[1]):
-        result['state'] = 'out_of_bounds'
-        return result
-    result.update(valid=True, state='predicted', pred_box=[round(x,2) for x in p],
-                  pred_cx=round(cx,2), pred_ex_left=round(1-2*cx/size[0],5),
-                  pred_height_ratio=round(h/size[1],5), vx_px_s=round(motion[0][1],2))
-    for key in ('verify_age_ms', 'track_score'):
-        if key in obs:
-            result[key] = obs[key]
+    # 首帧、滤波器重置或外推越界时，直接使用当前观测，不丢弃目标。
+    p = box
+    vx = vy = 0.
+    if motion and age <= horizon:
+        cx, cy, w, h = (x + v * age for x, v in motion)
+        if (0 <= cx-w/2 < cx+w/2 <= size[0] and 0 <= cy-h/2 < cy+h/2 <= size[1]):
+            p = (cx-w/2, cy-h/2, cx+w/2, cy+h/2)
+            vx, vy = motion[0][1], motion[1][1]
+    x1, y1, x2, y2 = p
+    result.update(valid=True, state='predicted' if p is not box else 'tracking',
+                  pred_box=[round(x, 2) for x in p], pred_cx=round((x1+x2)/2, 2),
+                  pred_ex_left=round(1-(x1+x2)/size[0], 5),
+                  pred_height_ratio=round((y2-y1)/size[1], 5),
+                  verify_age_ms=obs.get('verify_age_ms'),
+                  vx_px_s=round(vx, 2), vy_px_s=round(vy, 2))
     return result
 
 
@@ -148,10 +143,7 @@ class PredictionOutput:
                     self.report = None
                     print(report, file=sys.stderr, flush=True)
             except (OSError,ValueError) as exc:
-                self.closed.set()
                 print('KF output failed:', exc, file=sys.stderr, flush=True)
-                import _thread
-                _thread.interrupt_main()
                 return
             with self.changed:
                 self.written += 1
@@ -205,7 +197,7 @@ class PredictionOutput:
             t=clock()
             result=estimate(sample,t,self.horizon)
             box, source, box_age = display_box(result, anchor, t, self.horizon)
-            if source not in ('kf', 'none'):
+            if not result['valid'] and box is not None:
                 gaps[result['state']] += 1
             seq+=1
             data=dict(seq=seq,t_mono_s=round(t,6),frame=result.get('frame'),
@@ -220,14 +212,14 @@ class PredictionOutput:
             if result['valid']:
                 y1,y2=data['pred_box'][1::2]
                 data.update(cy=round((y1+y2)/2,2),vx_px_s=result['vx_px_s'],
-                            vy_px_s=round(sample[4][1][1],2))
+                            vy_px_s=result['vy_px_s'])
             elif box is not None:
                 x1, y1, x2, y2 = box
                 w, h = data['size']
                 data.update(cx=round((x1+x2)/2,2), cy=round((y1+y2)/2,2),
                             ex_left=round(1-(x1+x2)/w,5), height_ratio=round((y2-y1)/h,5))
             advice = None if getattr(self.args, 'headless', False) else motion.proposal(
-                result, t, getattr(self.args, 'live', False), self.preview_control)
+                result, t, self.preview_control)
             if previous is not None:
                 deltas.append(1000*(t-previous))
                 n+=1
@@ -320,34 +312,10 @@ def three_view(base, output):
 
 def run(args):
     """main_predict owns capture, wave selection, tracking and the KF."""
-    sys.path.insert(0, str(HERE))
-    import main_predict as vision
-    from inspect import signature
-    if not {'on_result','kf_gap','before_run'} <= set(signature(vision.main).parameters):
-        raise SystemExit('请同步更新 main_predict.py，缺少启动前检查接口。')
-    model = args.model or MODELS / vision.default_model_name(args.rotate)
-    pose = args.pose_model
-    for path in (model,pose):
+    for path in (args.model,) if args.no_wave else (args.model, args.pose_model):
         if not path.is_file():
             raise SystemExit(f'Missing model: {path}')
     output = PredictionOutput(args)
-    # Keep main_predict's own detector, People, WaveGate, acquisition and loss handling.
-    saved_preview, saved_argv = vision.Preview, sys.argv
-    vision.Preview = three_view(saved_preview, output)
-    sys.argv = [str(vision.__file__), '--model', str(model), '--pose-model', str(pose),
-                '--camera-backend', args.camera_backend, '--port', str(args.port),
-                '--preview-fps', str(args.preview_fps)]
-    if args.wave_debug:
-        sys.argv.append('--trace')
-    if args.headless:
-        sys.argv.append('--headless')
-    for name in ('camera','camera_fps','size','video','pose_fps','rotate'):
-        value = getattr(args,name)
-        if value is not None:
-            sys.argv.extend(['--'+name.replace('_','-'),str(value)])
-    sys.argv.extend(args.vision_options)
-    print(f'KF-OUT | native main_predict | {args.camera_backend} | target {args.kf_hz} Hz | '
-          f'prediction limit {args.predict_ms} ms | models: {model.parent}',flush=True)
     controller = None
     if args.live:
         controller = threading.Thread(target=motion.run, args=(output,), name='mozi-motion')
@@ -356,7 +324,7 @@ def run(args):
             raise KeyboardInterrupt
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, interrupt)
-    def prepare():
+    try:
         if args.neutral or args.live:
             try:
                 motion.ensure_neutral(live=args.live)
@@ -367,54 +335,35 @@ def run(args):
             print('[motion] LIVE | waiting for a verified target', file=sys.stderr, flush=True)
             controller.start()
 
-    try:
-        vision.main(on_result=output.accept, kf_gap=output.gap, before_run=prepare)
+        vision.run(args, output.accept, output.gap, three_view(vision.Preview, output))
+    except (OSError, RuntimeError, ValueError, vision.cv2.error) as exc:
+        raise SystemExit(f'Follow: {exc}') from exc
     finally:
         output.close()
         if controller and controller.ident is not None:
             controller.join()
-        vision.Preview,sys.argv=saved_preview,saved_argv
         if (args.neutral or args.live) and output.worker.ident is not None:
             print('[motion] 程序结束，不自动卸力。请支撑机身并在板载控制页核对状态。', file=sys.stderr, flush=True)
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__,allow_abbrev=False,epilog='Additional options pass through to main_predict.py, including --wave-gap, --wave-window and --wave-span.')
-    parser.add_argument('--predict',action='store_true',help='Accepted for compatibility. Prediction is always enabled.')
+    parser = vision.argument_parser(__doc__)
+    parser.set_defaults(port=8766, preview_fps=tm.PREVIEW_HZ,
+                        pose_model=vision.MODELS/'yolov8n-pose_u8s8_conv_qdq.onnx')
+    parser.add_argument('--predict',action='store_true',help=argparse.SUPPRESS)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--neutral',action='store_true',help='Enable neutral pose at startup, preview only, no walk')
     modes.add_argument('--live',action='store_true',help='Enable neutral pose at startup, then follow a verified target')
-    parser.add_argument('--headless',action='store_true',help='No HTTP server or JPEG encoding')
-    parser.add_argument('--web-hz',type=int,default=tm.WEB_HZ,metavar='1..60',help='Web sample rate only')
-    parser.add_argument('--predict-ms',type=int,default=round(tm.KF_PREDICT_TIME*1000),metavar='1..600')
-    parser.add_argument('--gap-ms',type=int,default=round(tm.KF_MAX_GAP*1000),metavar='1..5000')
-    parser.add_argument('--kf-hz',type=int,default=tm.KF_OUTPUT_HZ,metavar='1..120')
-    parser.add_argument('--camera-backend',choices=('local','mozi'),default='local')
-    parser.add_argument('--camera',type=int)
-    parser.add_argument('--camera-fps',type=int)
-    parser.add_argument('--preview-fps',type=float,default=tm.PREVIEW_HZ)
-    parser.add_argument('--port',type=int,default=8766)
-    parser.add_argument('--size')
-    parser.add_argument('--rotate',type=int,choices=(0,90,180,270),default=0,
-                        help='Clockwise degrees before tracking. 90/270 select portrait YOLO unless --model is set.')
-    parser.add_argument('--model',type=Path,help='Override the automatic YOLO model selection.')
-    parser.add_argument('--pose-model',type=Path,default=MODELS/'yolov8n-pose_u8s8_conv_qdq.onnx')
-    parser.add_argument('--video',type=Path)
-
-    parser.add_argument('--pose-fps','--wave-hz',type=float,help='Forward to native --pose-fps; default from main_predict')
-    parser.add_argument('--wave-debug',action='store_true',help='Enable native --trace for pose sampling and ID 1 events')
-    args, args.vision_options=parser.parse_known_args()
+    parser.add_argument('--web-hz',type=int,default=tm.WEB_HZ,help='Web sample rate only')
+    parser.add_argument('--predict-ms',type=int,default=round(tm.KF_PREDICT_TIME*1000))
+    parser.add_argument('--gap-ms',type=int,default=round(tm.KF_MAX_GAP*1000))
+    parser.add_argument('--kf-hz',type=int,default=tm.KF_OUTPUT_HZ)
+    args = vision.parse_args(parser)
     actuate = args.live or args.neutral
     if actuate and (args.camera_backend != 'mozi' or args.video is not None):
         parser.error('--neutral/--live require --camera-backend mozi and cannot be used with --video')
-    if actuate and any(opt.startswith('--') and any(name.startswith(opt.split('=')[0])
-            for name in ('--video','--camera-backend','--no-wave','--no-kalman'))
-            for opt in args.vision_options):
-        parser.error('Ambiguous vision options in --neutral/--live mode. Use full option names.')
-    if '--no-wave' in args.vision_options or '--no-kalman' in args.vision_options:
-        parser.error('Native wave and Kalman must be enabled for this entry point.')
-    if not 1 <= args.predict_ms <= 600 or not 1 <= args.gap_ms <= 5000 or not 1 <= args.kf_hz <= 120 or not 1 <= args.web_hz <= 60:
-        parser.error('Expected --predict-ms 1..600, --gap-ms 1..5000, --kf-hz 1..120, --web-hz 1..60')
+    if min(args.predict_ms, args.gap_ms) < 0 or min(args.kf_hz, args.web_hz) <= 0:
+        parser.error('Expected non-negative prediction times and positive output rates')
     args.sink=sys.stdout
     with redirect_stdout(sys.stderr):
         run(args)

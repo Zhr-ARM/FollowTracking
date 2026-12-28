@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Wave to select ID 1. YOLO + NanoTrack (Mozi timing adaptation). Put this file beside demo.py and fusion_core.py.
 
-Local USB: python fusion_wave_output_mozi.py --camera-backend local --port 8766
-Mozi CSI:  python3 fusion_wave_output_mozi.py --camera-backend mozi --port 8766
-Replay:    python3 fusion_wave_output_mozi.py --video test.mp4 --headless --trace
+Local USB: python main_predict.py --camera-backend local --port 8766
+Mozi CSI:  python3 main_predict.py --camera-backend mozi --port 8766
+Replay:    python3 main_predict.py --video test.mp4 --headless --trace
 The source modules, weights and (if enabled) fusion.html stay in the project.
 """
 
@@ -26,10 +26,9 @@ import src.timing as tm
 
 HERE = Path(__file__).resolve().parent
 MODELS = HERE / "models"
-VISION = HERE / "main.py"
 
 from demo import start_tracker
-from fusion_core import (Observation, People, appearance, appearance_distance,
+from fusion_core import (Observation, appearance, appearance_distance, match_target,
                          catch_up, tracked_box, warp_box, xyxy)
 from src.detector import Detector
 from src.postprocess import box_iou, postprocess
@@ -85,12 +84,6 @@ class Performance:
         print(json.dumps(stats), flush=True)
 
 
-def trim_history(history):
-    # Preserve the 150 ms sampling grid and its last anchor while YOLO is idle.
-    while len(history) > 1:
-        history.popleft()
-
-
 ROTATIONS = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180,
              270: cv2.ROTATE_90_COUNTERCLOCKWISE}
 
@@ -113,14 +106,13 @@ def capture(args, cap):
         from camera_local import open_local_camera
         open_local_camera(cap, args.camera, args.width, args.height, args.camera_fps)
     else:
-        from camera import list_cameras, open_camera, read_frame
+        from camera import list_cameras, open_camera
         cameras = list_cameras()
         if args.camera not in cameras:
             raise RuntimeError(f"Available camera IDs: {list(cameras)}")
         camera_cap = CaptureRate(cap, args.camera_fps) if args.camera_fps else cap
         open_camera(camera_cap, cameras[args.camera], (args.width, args.height),
                     crop=True, low_latency=True, source=f"{args.width}x{args.height}")
-        return read_frame
     return read_opencv_frame
 
 
@@ -329,17 +321,6 @@ class OutputKalman:
         return x1, y1, x2, y2
 
 
-def recovered_matches(frame, box, score, target, min_score):
-    """仅在 NanoTrack 已恢复且当前外观与检测样本接近时跳过重放。"""
-    if box is None or score is None or score < max(.80, min_score):
-        return False
-    if target.feature is None:
-        return False
-    feature = appearance(frame.image, xyxy(box))
-    return feature is not None and appearance_distance(target.feature, feature) < .32
-
-
-# 只在首次选人时工作，不改变 fusion_core 的 ID 分配或追踪代码。
 class WaveGate:
     def __init__(self, path, threads, span, max_gap=tm.WAVE_GAP_LOCAL, window=tm.WAVE_WINDOW_LOCAL):
         import numpy as np
@@ -524,7 +505,7 @@ class MoziBearing:
         return round(math.atan2(y,x),6)
 
 
-def follow_observation(frame, output_box, score, acquired, verified_at, suspect, calibration, now):
+def follow_observation(frame, output_box, score, acquired, verified_at, calibration, now):
     """每个处理帧计算。只保留本地观测，不发送消息或运动指令。"""
     h,w = frame.image.shape[:2]
     if calibration is not None and calibration.size != [w,h]:
@@ -532,7 +513,7 @@ def follow_observation(frame, output_box, score, acquired, verified_at, suspect,
     if output_box is None:
         state = "lost" if acquired else "waiting"
     else:
-        state = "uncertain" if suspect else "tracking"
+        state = "tracking"
     obs = dict(frame=frame.number, read_mono_s=round(frame.time,6), state=state,
                target_id=1 if acquired else None, valid=(state=="tracking"),
                center_px=None, ex_left=None, height_ratio=None, edge=None,
@@ -556,40 +537,34 @@ def print_follow(obs):
     print("[follow] " + " ".join(f"{k}={show(v)}" for k,v in obs.items()), flush=True)
 
 
-def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP):
+def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
     calibration = MoziBearing(args.mozi_intrinsics) if args.mozi_intrinsics else None
     verified_at = last_output_state = None
-    suspect = False
     next_output = 0.0
     cv2.setNumThreads(args.threads)
     detector = Detector(args.model, args.yolo_threads)
     gate = (WaveGate(args.pose_model, args.pose_threads, args.wave_span,
                      args.wave_gap, args.wave_window) if not args.no_wave else None)
-    scanning = pose_job = False
-    empty_since = None
     if gate is not None:
-        print("Waiting for person, then raise one wrist above shoulder and wave sideways.", flush=True)
-        print(f"Wave timing: max_gap={args.wave_gap:.2f}s, window={args.wave_window:.2f}s, "
-              f"pose_threads={args.pose_threads}; minimum 5 samples / 3 swings", flush=True)
+        print("Raise one wrist above shoulder and wave sideways.", flush=True)
     cap = cv2.VideoCapture()
     pool = ThreadPoolExecutor(max_workers=1, initializer=prioritize_tracking, initargs=(args.yolo_nice,))
     web = None
-    preview = None if args.headless else Preview()
-    people = People()
+    preview = None if args.headless else preview_class()
+    target = None
     smoother = None if args.no_kalman else OutputKalman(args.kf_noise, kf_gap)
-    print(f"Kalman={smoother is not None}, fast_replay={not args.legacy_replay}", flush=True)
+    # 仅在推理期间保存稀疏的回放帧。淘汰旧图像不影响目标或追踪器。
     history = deque(maxlen=18)
     live_times, detection_times = deque(maxlen=25), deque(maxlen=6)
     pose_times = deque(maxlen=6)
     tracker = None
     future = sample = hint = last_yolo_frame = None
     next_detect = 0.0
-    weak = missed = count = repairs = acquisitions = 0
+    count = repairs = acquisitions = 0
     box = score = yolo_ms = None
     last_action = "waiting"
     highest = 0
     perf = None
-    weak_since = None
     next_preview = 0.0
     try:
         read_frame = capture(args, cap)
@@ -604,9 +579,13 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP):
             start = monotonic()
             image = read_frame(cap)
             if image is None or image.size == 0:
-                if args.video and count:
+                if args.video:
+                    if not count:
+                        raise RuntimeError("No frame from video")
                     break
-                raise RuntimeError("No frame from camera")
+                # 暂时取不到图时继续读，运控独立检查最后一帧的时间。
+                sleep(1 / (args.camera_fps or 30))
+                continue
             # 保留传感器视场，在旋转和追踪之前缩小，降低访存和预览开销。
             if args.half_res:
                 image = cv2.resize(image, None, fx=.5, fy=.5, interpolation=cv2.INTER_LINEAR)
@@ -619,224 +598,106 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP):
                 print(f"Input: {image.shape[1]}x{image.shape[0]}, "
                       f"source={args.video or args.camera_backend}, rotate={args.rotate}, model={args.model}", flush=True)
             perf.add("read", (frame.time - start) * 1000)
-            if not history or frame.time - history[-1].time >= tm.HISTORY_INTERVAL:
+            if future is not None and (not history or frame.time - history[-1].time >= tm.HISTORY_INTERVAL):
                 history.append(frame)
-                if future is None and not args.full_history:
-                    trim_history(history)
                 perf.peak_bytes = max(perf.peak_bytes, sum(f.image.nbytes for f in history))
             score = box = None
             track_ms = None
             restart_filter = False
-            corrected = False
             if tracker is not None:
                 t = monotonic()
                 box, score = tracked_box(tracker, image, args.min_track_score)
                 track_ms = round((monotonic() - t) * 1000, 1)
                 perf.add("track", track_ms)
                 if box is None:
-                    weak += 1
-                    if weak_since is None:
-                        weak_since = frame.time
-                    # Ask for verification early without queuing a second job.
-                    if weak == 2 and args.loss_seconds > 0:
-                        next_detect = 0.0
-                    lost = (frame.time - weak_since >= args.loss_seconds
-                            if args.loss_seconds > 0 else weak >= 4)
-                    if lost:
-                        tracker = None
-                        weak, weak_since = 0, None
-                        last_action = "nano-lost"
-                        perf.event(last_action)
-                        next_detect = 0.0
-                else:
-                    weak, weak_since = 0, None
+                    # 保留 NanoTrack，下一帧仍可恢复；同时立即请求 YOLO 找回。
+                    next_detect = 0.
 
-            ready = future is not None and future.done()
-            selecting = False
-            if ready and pose_job:
-                found, pose_ms = future.result()
-                future = None
-                ready = False
-                perf.add("pose", pose_ms)
-                perf.event("pose-sample")
-                pose_times.append(monotonic())
-                if gate.stamp is not None:
-                    perf.add("pose_gap", (sample.time - gate.stamp) * 1000)
+            if future is not None and future.done():
                 age = monotonic() - sample.time
-                if age > args.max_yolo_age:
-                    gate.previous = []
-                    gate.stamp = None
-                    gate.debug = {}
-                    chosen, last_action = None, "wave-stale"
-                else:
+                last_yolo_frame = sample.number
+                if gate is not None:
+                    found, yolo_ms = future.result()
+                    pose_times.append(monotonic())
+                    perf.add("pose", yolo_ms)
                     chosen, last_action = gate.select(found, sample.time)
-                # 每次 Pose 推理都更新右侧预览。负数只用于预览候选，
-                # 不进入 People，不分配正式身份；真正锁定后才显示 ID 1。
-                if preview is not None:
-                    preview.put("yolo", sample, {
-                        "frame": sample.number, "size": [sample.image.shape[1], sample.image.shape[0]],
-                        "boxes": [[-(i+1), *b, round(conf, 2)]
-                                  for i, (b, conf, _) in enumerate(found)],
-                        "ms": round(pose_ms, 1), "phase": "pose",
-                        "pose_fps": rate(pose_times), **gate.debug,
-                    })
-                if chosen is None:
-                    perf.event(last_action)
-                if args.trace:
-                    print(json.dumps({"event": last_action, "people": len(found),
-                                      "pose_ms": round(pose_ms,1), "frame": sample.number,
-                                      "pose_fps": rate(pose_times),
-                                      "age_ms": round(age*1000), **gate.debug}), flush=True)
-                if chosen is None:
-                    if not found:
-                        if empty_since is None:
-                            empty_since = sample.time
-                        if sample.time - empty_since >= tm.WAVE_EMPTY_TIME:
-                            scanning = False
-                            next_detect = 0.
-                    else:
-                        empty_since = None
-                    if not args.full_history:
-                        trim_history(history)
-                    sample = hint = None
+                    boxes = [[-(i+1), *b, round(conf, 2)] for i, (b, conf, _) in enumerate(found)]
+                    if args.trace:
+                        print(json.dumps(dict(event=last_action, frame=sample.number,
+                                              people=len(found), **gate.debug)), flush=True)
+                    if chosen is not None:
+                        b, conf, _ = chosen
+                        target = Observation(b, conf, appearance(sample.image, b))
+                        print("Wave locked: ID 1. Pose inference stopped.", flush=True)
+                    match = target
                 else:
-                    # 只传入胜出的一个人，People 的首次编号就是 1。
-                    chosen_box, conf, _ = chosen
-                    obs = Observation(chosen_box, conf, appearance(sample.image, chosen_box))
-                    observations, yolo_ms, stages = [obs], round(pose_ms,1), {}
-                    selecting = ready = True
-            if ready:
-                if not selecting:
                     observations, yolo_ms, stages = future.result()
-                future = None
-                consumed = monotonic()
-                age = consumed - sample.time
-                if not selecting:
-                    detection_times.append(consumed)
+                    detection_times.append(monotonic())
                     perf.yolos += 1
                     perf.add("age", age * 1000)
                     perf.add("yolo", yolo_ms)
-                for key, value in stages.items():
-                    perf.add(key, value)
-                fresh = age <= args.max_yolo_age
-                waiting = gate is not None and not selecting
-                if waiting and fresh and observations:
-                    scanning = True
-                    next_detect = 0.
-                    empty_since = None
-                    gate.previous = []
-                    gate.stamp = None
-                    pose_times.clear()
-                    detection_times.clear()
-                    print("Person detected. Wave left-right repeatedly above shoulder.", flush=True)
+                    for key, value in stages.items():
+                        perf.add(key, value)
+                    match = match_target(observations, target, hint, sample.image.shape)
+                    boxes = [[1 if obs is match else -(i+1), *obs.box, round(obs.score, 2)]
+                             for i, obs in enumerate(observations)]
+                    last_action = "yolo-miss" if target else "waiting"
 
-                # 初次锁定前尚无已确认的跟随身份。每次有效的首次捕获
-                # 都从新的 People 映射开始，避免 catch_up 失败后 ID 1
-                # 成为长期残留的身份。成功捕获后绝不自动重置 People。
-                if fresh and not waiting and acquisitions == 0:
-                    people = People()
-                assigned = (people.update(observations, sample.image.shape, hint)
-                            if fresh and not waiting else {})
-                highest = max(highest, len(assigned))
-                last_yolo_frame = sample.number
+                highest = max(highest, len(boxes))
                 if preview is not None:
                     preview.put("yolo", sample, {
                         "frame": sample.number, "size": [sample.image.shape[1], sample.image.shape[0]],
-                        "boxes": ([[number, *obs.box, round(obs.score, 2)] for number, obs in assigned.items()]
-                                  if not waiting and fresh else
-                                  [[-(i+1), *obs.box, round(obs.score, 2)]
-                                   for i, obs in enumerate(observations)]),
-                        "ms": yolo_ms, "phase": "pose" if selecting else "detect",
+                        "boxes": boxes, "ms": round(yolo_ms, 1),
+                        "phase": "pose" if gate else "detect",
+                        **(gate.debug if gate else {}),
                     })
-                target = assigned.get(1)
-                if not fresh:
-                    last_action = "yolo-stale"
-                elif waiting:
-                    last_action = "wave-wait" if scanning else "waiting"
-                elif target is None:
-                    missed += 1
-                    last_action = "yolo-miss"
-                    if missed >= 2:
-                        # Allow one immediate retry when dropping an active track.
-                        # Repeated empty results must still obey the search interval.
-                        if tracker is not None:
-                            next_detect = 0.0
-                        tracker = box = None
-                        weak, weak_since = 0, None
-                else:
-                    missed = 0
-                    # 提交时没有框，返回时却已恢复。只有单人且外观一致才省掉重放。
-                    # 多人、低分、外观冲突、首次捕获、当前丢失均走原有 catch_up。
-                    skip_replay = False
-                    if (not args.legacy_replay and tracker is not None and box is not None
-                            and hint is None and len(observations) == 1):
-                        checked = monotonic()
-                        skip_replay = recovered_matches(frame, box, score, target, args.min_track_score)
-                        perf.add("replay_check", (monotonic() - checked) * 1000)
-                    if skip_replay:
-                        last_action = "yolo-confirm"
-                        perf.event("replay-skipped")
-                    elif tracker is None or box is None or hint is None:
-                        perf.event("replay-run")
+                # 检测仅用于建立、校正或找回目标。漏检、回放失败均不覆盖当前框。
+                if match is not None:
+                    gate = None
+                    overlap = box_iou(hint, match.box) if hint else 0.
+                    if box is None or overlap < .18:
                         before_replay = monotonic()
-                        trial, recovered = catch_up(sample, target, history, frame, args.min_track_score)
+                        trial, recovered = catch_up(sample, match, history, frame, args.min_track_score)
                         perf.add("catch_up", (monotonic() - before_replay) * 1000)
                         if trial is not None:
-                            tracker, box, weak = trial, recovered, 0
-                            weak_since = None
+                            tracker, box = trial, recovered
                             acquisitions += 1
                             restart_filter = True
                             last_action = "yolo-acquire"
                         else:
                             last_action = "catch-up-miss"
-                            if acquisitions == 0:
-                                perf.event("initial-acquire-retry")
-                            next_detect = min(next_detect, sample.time + args.interval)
-                    else:
-                        overlap = box_iou(hint, target.box)
-                        if .18 <= overlap < .78:
-                            adjusted = warp_box(target.box, hint, xyxy(box), image.shape)
-                            if adjusted is not None:
-                                tracker, box = start_tracker(image, adjusted), adjusted
-                                repairs += 1
-                                corrected = True
-                                last_action = "yolo-correct"
-                            else:
-                                last_action = "warp-rejected"
+                            next_detect = 0.
+                    elif overlap < .78:
+                        adjusted = warp_box(match.box, hint, xyxy(box), image.shape)
+                        if adjusted is not None:
+                            tracker, box = start_tracker(image, adjusted), adjusted
+                            repairs += 1
+                            restart_filter = True
+                            last_action = "yolo-correct"
                         else:
-                            last_action = "yolo-confirm" if overlap >= .78 else "keep-nano"
-                if selecting:
-                    if restart_filter:
-                        print("Wave locked: ID 1. Pose inference stopped.", flush=True)
-                        perf.event("wave-locked")
-                        gate = None
-                        scanning = False
-                        next_detect = frame.time + args.locked_interval
+                            last_action = "keep-nano"
                     else:
-                        # 旧帧追赶失败时不能留下半初始化的 ID 1。
-                        people = People()
-                        gate.previous = []
-                        gate.stamp = None
-                        next_detect = 0.
-                        print("Lock failed. Wave again.", flush=True)
-                if last_action in ("yolo-acquire", "yolo-confirm", "yolo-correct"):
-                    verified_at = sample.time
-                    suspect = False
-                elif last_action in ("yolo-miss", "keep-nano", "warp-rejected", "catch-up-miss"):
-                    suspect = True
-                perf.event(last_action)
-                if args.trace:
-                    print(json.dumps({"event": last_action, "frame": count, "yolo_frame": last_yolo_frame,
-                                      "age_ms": round(age * 1000), "ids": list(assigned), "yolo_ms": yolo_ms}), flush=True)
+                        last_action = "yolo-confirm"
 
-                sample = hint = None
-                if not args.full_history:
-                    trim_history(history)
+                    if restart_filter or (box is not None and overlap >= .78):
+                        if target is None or target.feature is None:
+                            target = match
+                        else:
+                            target.box = match.box
+                            if appearance_distance(target.feature, match.feature) < .32:
+                                target.feature = .88 * target.feature + .12 * match.feature
+                        verified_at = sample.time
+                        next_detect = sample.time + args.locked_interval
+                perf.event(last_action)
+                if args.trace and gate is None:
+                    print(json.dumps(dict(event=last_action, frame=count, yolo_frame=last_yolo_frame,
+                                          age_ms=round(age * 1000), yolo_ms=yolo_ms)), flush=True)
+                future = sample = hint = None
+                history.clear()
 
             if future is None and frame.time >= next_detect:
                 sample, hint = frame, xyxy(box) if box is not None else None
-                pose_job = scanning and gate is not None
-                if pose_job:
+                if gate is not None:
                     future = pool.submit(gate.infer, sample)
                     interval = 1 / args.pose_fps
                 else:
@@ -849,19 +710,16 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP):
                 output_box = raw_box
             else:
                 kf_start = monotonic()
-                output_box = smoother.update(box, frame.time, image.shape,
-                                             restart_filter or tracker is None or (on_result is not None and corrected))
+                output_box = smoother.update(box, frame.time, image.shape, restart_filter)
                 perf.add("kf", (monotonic() - kf_start) * 1000)
             # 只观察最终结果，不修改跟踪器，也不受网页预览限帧影响。
             output_time = monotonic()
-            obs = follow_observation(frame, output_box, None if restart_filter or corrected else score,
-                                     acquisitions, verified_at, suspect, calibration, output_time)
+            obs = follow_observation(frame, output_box, None if restart_filter else score,
+                                     target is not None, verified_at, calibration, output_time)
             if on_result is not None:
                 # 只发布真实帧快照，预测线程不持有滤波器、图像或跟踪器的引用。
-                if smoother is not None and tracker is None:
-                    smoother.reset()
                 motion = None
-                if smoother is not None and smoother.samples >= 2:
+                if smoother is not None and smoother.samples >= 2 and output_box is not None:
                     motion = tuple((float(a[0]), float(a[1])) for a in smoother.axes)
                 obs.update(read_ms=round((frame.time-start)*1000, 1), track_ms=track_ms)
                 on_result(obs, raw_box, output_box, (image.shape[1], image.shape[0]), motion)
@@ -890,15 +748,14 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP):
                 continue
             if args.preview_fps:
                 next_preview = now + 1.0 / args.preview_fps
-            status = "tracking" if box is not None else ("lost" if acquisitions else "waiting")
             data = {
                 "frame": count, "size": [image.shape[1], image.shape[0]], "target": 1,
-                "box": output_box, "raw_box": raw_box, "status": status, "event": last_action,
+                "box": output_box, "raw_box": raw_box, "status": obs["state"], "event": last_action,
                 "score": round(score, 3) if score is not None else None,
                 "track_ms": track_ms, "fps": rate(live_times),
-                "yolo_fps": 0.0 if scanning else rate(detection_times),
-                "pose_fps": rate(pose_times) if scanning else None,
-                "phase": "pose" if scanning else "detect",
+                "yolo_fps": 0.0 if gate else rate(detection_times),
+                "pose_fps": rate(pose_times) if gate else None,
+                "phase": "pose" if gate else "detect",
                 "yolo_frame": last_yolo_frame, "yolo_ms": yolo_ms,
                 "repairs": repairs, "acquisitions": acquisitions,
             }
@@ -918,8 +775,8 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP):
                       "acquisitions": acquisitions, "last_yolo_ms": yolo_ms}), flush=True)
 
 
-def main(on_result=None, kf_gap=tm.KF_MAX_GAP, *, before_run=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def argument_parser(description=__doc__):
+    parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
     parser.add_argument("--camera-backend", choices=("local", "mozi"), default="local",
                         help="Local USB/webcam or Mozi CSI capture; --video overrides both.")
     parser.add_argument("--camera", type=int,
@@ -931,9 +788,6 @@ def main(on_result=None, kf_gap=tm.KF_MAX_GAP, *, before_run=None):
     parser.add_argument("--height", type=int)
     parser.add_argument("--camera-fps", type=int, help="Capture FPS (local 30, Mozi 15, 0 for driver default)")
     parser.add_argument("--preview-fps", type=float, default=tm.NATIVE_PREVIEW_HZ, help="Live web preview limit only, 0 for unlimited")
-    parser.add_argument("--loss-seconds", type=float, default=tm.TRACK_LOSS_TIME,
-                        help="Continuous weak track duration before reset. 0 restores legacy 4-frame rule.")
-    parser.add_argument("--full-history", action="store_true", help="Keep the original 18-frame rolling history even between detections")
     parser.add_argument("--stats-every", type=float, default=tm.STATS_INTERVAL, help="Seconds between reports. 0 for final only")
     parser.add_argument("--rotate", type=int, choices=(0, 90, 180, 270), default=0,
                         help="Clockwise degrees before tracking. 90/270 select portrait YOLO unless --model is set.")
@@ -947,21 +801,19 @@ def main(on_result=None, kf_gap=tm.KF_MAX_GAP, *, before_run=None):
     parser.add_argument("--yolo-nice", type=int, default=7, help="Linux scheduler priority reduction for the YOLO worker.")
     parser.add_argument("--interval", type=float, default=tm.YOLO_INTERVAL, help="YOLO interval while looking for target 1.")
     parser.add_argument("--locked-interval", type=float, default=tm.YOLO_LOCKED_INTERVAL, help="YOLO interval while NanoTrack has a valid box.")
-    parser.add_argument("--max-yolo-age", type=float, default=tm.YOLO_MAX_AGE)
     parser.add_argument("--confidence", type=float, default=.40)
     parser.add_argument("--min-track-score", type=float, default=.70)
     parser.add_argument("--frames", type=int, default=0)
     parser.add_argument("--headless", action="store_true")
-    parser.add_argument("--trace", action="store_true", help="Print one JSON line for each YOLO result.")
+    parser.add_argument("--trace", "--wave-debug", action="store_true", help="Print one JSON line for each YOLO result.")
     parser.add_argument("--no-kalman", action="store_true", help="Output unfiltered boxes.")
     parser.add_argument("--kf-noise", type=float, default=1.0,
                         help="Measurement noise multiplier, 0.1 to 10. Higher is smoother with more lag.")
-    parser.add_argument("--legacy-replay", action="store_true", help="Use original catch-up policy.")
     parser.add_argument("--trace-boxes", action="store_true",
                         help="Print raw and output xyxy per frame, including headless. Costs I/O.")
     parser.add_argument("--pose-model", type=Path, default=MODELS / "yolov8n-pose.onnx")
     parser.add_argument("--no-wave", action="store_true", help="Original leftmost target selection")
-    parser.add_argument("--pose-fps", type=float, default=tm.POSE_HZ, help="Maximum sampling rate while selecting")
+    parser.add_argument("--pose-fps", "--wave-hz", type=float, default=tm.POSE_HZ, help="Maximum sampling rate while selecting")
     parser.add_argument("--wave-span", type=float, default=.32, help="Min movement in shoulder widths")
     parser.add_argument("--wave-gap", type=float,
                         help="Max valid adjacent pose sample gap (Mozi 1.5s, local 0.7s)")
@@ -970,6 +822,10 @@ def main(on_result=None, kf_gap=tm.KF_MAX_GAP, *, before_run=None):
     parser.add_argument("--follow-hz",type=float,default=tm.FOLLOW_LOG_HZ,
                         help="Console output Hz; 0 prints every processed frame. State changes print immediately.")
     parser.add_argument("--mozi-intrinsics",type=Path,help="Optional matching chest camera calibration JSON")
+    return parser
+
+
+def parse_args(parser):
     args = parser.parse_args()
     if args.model is None:
         args.model = MODELS / default_model_name(args.rotate)
@@ -989,8 +845,8 @@ def main(on_result=None, kf_gap=tm.KF_MAX_GAP, *, before_run=None):
         parser.error("--half-res is incompatible with full-resolution intrinsics")
     if args.mozi_intrinsics and args.camera_backend!="mozi" and not args.video:
         parser.error("Built-in extrinsics are for Mozi chest RGB only. Omit --mozi-intrinsics on a local webcam.")
-    if not (2 <= args.pose_fps <= 60 and .1 <= args.wave_span <= 2):
-        parser.error("Expected pose-fps 2..60 and wave-span 0.1..2")
+    if not (0 < args.pose_fps <= 60 and .1 <= args.wave_span <= 2):
+        parser.error("Expected pose-fps (0,60] and wave-span 0.1..2")
     if not .1 <= args.kf_noise <= 10:
         parser.error("--kf-noise must be between 0.1 and 10")
     if args.size and (args.width is not None or args.height is not None):
@@ -1003,19 +859,23 @@ def main(on_result=None, kf_gap=tm.KF_MAX_GAP, *, before_run=None):
     if args.camera_fps is None:
         args.camera_fps = tm.CAMERA_HZ_LOCAL if args.camera_backend == "local" else tm.CAMERA_HZ_MOZI
     if not all(math.isfinite(x) and x >= 0 for x in
-               (args.loss_seconds, args.preview_fps, args.stats_every)):
+               (args.preview_fps, args.stats_every, args.interval, args.locked_interval)):
         parser.error("Timing values must be finite and non-negative")
     if args.camera is None:
         args.camera = 0 if args.camera_backend == "local" else 1
     if (args.camera < 0 or min(args.width, args.height) < 1
             or min(args.threads, args.yolo_threads) < 1 or not 0 <= args.camera_fps <= 60 or args.frames < 0 or not 1 <= args.port <= 65535
-            or not 0 <= args.yolo_nice <= 19 or not args.interval >= .1 or not args.locked_interval >= .1 or not args.max_yolo_age > 0
+            or not 0 <= args.yolo_nice <= 19
             or not 0 < args.confidence <= 1 or not 0 < args.min_track_score <= 1):
         parser.error("Invalid port, model thresholds, frame limit, threads or timing.")
-    if before_run is not None:
-        before_run()  # 所有命令行参数校验通过后，才允许上层准备硬件。
+    return args
+
+
+def main():
+    parser = argument_parser()
+    args = parse_args(parser)
     try:
-        run(args, on_result, kf_gap)
+        run(args)
     except KeyboardInterrupt:
         pass
     except (OSError, RuntimeError, ValueError, cv2.error) as exc:
