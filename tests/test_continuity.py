@@ -5,7 +5,8 @@ import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
-from contextlib import redirect_stderr
+from src.session import FollowSession
+from src.gaits import registry
 
 import follow
 import main_predict
@@ -34,50 +35,50 @@ class DirectControl(unittest.TestCase):
 
 class FollowLoop(unittest.TestCase):
     def simulate(self, blocked):
-        class Clock:
-            step = 0
-            def is_set(self):
-                return self.step >= 135
-            def wait(self, delay):
-                self.step += 1
-            def now(self):
-                return self.step / 10 + (305 if self.step >= 100 else 0)
+        # Drive one deterministic writer tick at a time. GET snapshots arrive
+        # at half the command rate, independently from repeated visual frames.
+        now = 10.
+        cmds, modes = {}, []
+        output = SimpleNamespace(closed=threading.Event(),
+                                 session=FollowSession(SimpleNamespace(live=True, headless=True)))
 
-        clock = Clock()
-        cmds, modes, polls = {}, [], []
-        output = SimpleNamespace(closed=clock)
         def api(path, body=None):
-            if path == 'status':
-                polls.append(clock.step)
-                return status(mode=modes[-1] if modes else 'neutral', policy_state='running',
-                              input_fresh=bool(cmds), requested_velocity=cmds.get(clock.step-1),
-                              walk_ready=not (blocked == 'gait' and 10 <= clock.step < 90))
             if path == 'command':
-                cmds[clock.step] = body
-            if path == 'mode':
+                cmds[step] = body
+            elif path == 'mode':
                 modes.append(body['mode'])
+            else:
+                self.fail("GET in writer")
             return {}
+
         def current(control):
-            if blocked == 'vision' and 10 <= clock.step < 90:
+            if blocked == 'vision' and 10 <= step < 90:
                 return dict(valid=False, state='lost')
-            b = (100, 200, 420, 627)
-            return dict(valid=True, frame=clock.step, state='predicted',
-                        read_mono_s=clock.now()-.04, size=(1000,1000),
-                        raw_box=b,box=b,pred_box=b,pred_height_ratio=.427,
-                        pred_ex_left=.48, processing_ms=30,verify_age_ms=300)
+            return dict(valid=True, frame=step, age_ms=40, size=(1000, 1000),
+                        raw_box=(100, 200, 420, 627), pred_height_ratio=.427, pred_ex_left=.48)
+
         output.current = current
-        with patch.object(motion,'api',api), patch.object(motion,'monotonic',clock.now), \
-             patch.object(motion,'park') as park, redirect_stderr(io.StringIO()):
-            motion.follow(output)
-            park.assert_called_once()
-        self.assertEqual(modes,['walk'])
-        self.assertEqual(polls, [0, *range(0, 135, 10)])
-        self.assertEqual(len(cmds), 135)
+        monitor = motion.StatusMonitor(output.session, api)
+        with patch.object(motion, 'monotonic', lambda: now):
+            loop = motion.MotionLoop(output, api, monitor)
+            for step in range(135):
+                now += .05
+                if step % 2 == 0:
+                    s = status(mode=modes[-1] if modes else 'neutral',
+                               input_fresh=bool(cmds), requested_velocity=cmds.get(step-1),
+                               walk_ready=not (blocked == 'gait' and 10 <= step < 90))
+                    monitor.latest = now, s, registry([])
+                loop.tick(now)
+
+        self.assertEqual(modes, ['walk'])
+        self.assertEqual(list(cmds), list(range(2, 135)))
         self.assertLess(cmds[9]['vtheta'], 0)
-        for step in range(10,90):
+        for step in range(10, 90):
             self.assertEqual(cmds[step], motion.ZERO)
-        self.assertLess(cmds[90]['vtheta'],0)
-        self.assertLess(cmds[134]['vtheta'],0)
+        if blocked == 'vision':
+            self.assertEqual(cmds[90], motion.ZERO)  # reacquire on a second frame
+        self.assertLess(cmds[91]['vtheta'], 0)
+        self.assertLess(cmds[134]['vtheta'], 0)
 
     def test_long_vision_pause(self):
         self.simulate('vision')

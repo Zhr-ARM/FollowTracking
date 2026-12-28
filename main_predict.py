@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 
 import cv2
 import src.timing as tm
+from src.cpu import add_args, configure_cpus, pin
 
 HERE = Path(__file__).resolve().parent
 MODELS = HERE / "models"
@@ -277,7 +278,8 @@ class Preview:
         return Handler
 
 
-def prioritize_tracking(nice):
+def prioritize_tracking(nice, cpus):
+    pin(cpus)
     # Linux scheduling priority is per thread. Keep the camera and NanoTrack responsive.
     if nice and sys.platform.startswith("linux"):
         thread = get_native_id()
@@ -369,6 +371,17 @@ class OutputKalman:
         return x1, y1, x2, y2
 
 
+POSE_CONFIDENCE = .35
+
+
+def tracking_result(tracker, image, threshold):
+    """Read NanoTrack once. A weak rectangle is for the preview only."""
+    rect, score = tracked_box(tracker, image, -math.inf)
+    if rect is None or score is None or not math.isfinite(score):
+        return None, None, None
+    return (rect if score >= threshold else None), score, tuple(map(int, xyxy(rect)))
+
+
 class WaveGate:
     def __init__(self, path, threads, span, max_gap=tm.WAVE_GAP_LOCAL, window=tm.WAVE_WINDOW_LOCAL):
         import numpy as np
@@ -412,7 +425,7 @@ class WaveGate:
         if out.ndim != 3 or out.shape[:2] != (1, 56):
             raise ValueError(f"Expected YOLOv8 Pose (1,56,N), nms=False. Got {out.shape}")
         rows = out[0].T
-        rows = rows[(rows[:, 4] >= .35) & np.isfinite(rows).all(axis=1)]
+        rows = rows[(rows[:, 4] >= POSE_CONFIDENCE) & np.isfinite(rows).all(axis=1)]
         boxes, scores, poses = [], [], []
         for row in rows:
             cx, cy, bw, bh, conf = map(float, row[:5])
@@ -430,7 +443,7 @@ class WaveGate:
             poses.append(k)
         found = []
         if boxes:
-            keep = cv2.dnn.NMSBoxes(boxes, scores, .35, .5)
+            keep = cv2.dnn.NMSBoxes(boxes, scores, POSE_CONFIDENCE, .5)
             for i in np.asarray(keep).reshape(-1):
                 found.append((xyxy(boxes[i]), scores[i], poses[i]))
         return found, (monotonic()-start)*1000
@@ -590,13 +603,21 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
     verified_at = last_output_state = None
     next_output = 0.0
     cv2.setNumThreads(args.threads)
-    detector = Detector(args.model, args.yolo_threads)
-    gate = (WaveGate(args.pose_model, args.pose_threads, args.wave_span,
-                     args.wave_gap, args.wave_window) if not args.no_wave else None)
+    inference = getattr(args, 'cpu_plan', {}).get('inference')
+    # ORT workers inherit the creator's mask at session construction.
+    restore = os.sched_getaffinity(0) if inference else None
+    try:
+        pin(inference)
+        detector = Detector(args.model, args.yolo_threads)
+        gate = (WaveGate(args.pose_model, args.pose_threads, args.wave_span,
+                         args.wave_gap, args.wave_window) if not args.no_wave else None)
+    finally:
+        pin(restore)
     if gate is not None:
         print("Raise one wrist above shoulder and wave sideways.", flush=True)
     cap = cv2.VideoCapture()
-    pool = ThreadPoolExecutor(max_workers=1, initializer=prioritize_tracking, initargs=(args.yolo_nice,))
+    pool = ThreadPoolExecutor(max_workers=1, initializer=prioritize_tracking,
+                              initargs=(args.yolo_nice, inference), thread_name_prefix="vision-infer")
     web = None
     preview = None if args.headless else preview_class()
     target = None
@@ -649,12 +670,12 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
             if future is not None and (not history or frame.time - history[-1].time >= tm.HISTORY_INTERVAL):
                 history.append(frame)
                 perf.peak_bytes = max(perf.peak_bytes, sum(f.image.nbytes for f in history))
-            score = box = None
+            score = box = preview_box = None
             track_ms = None
             restart_filter = False
             if tracker is not None:
                 t = monotonic()
-                box, score = tracked_box(tracker, image, args.min_track_score)
+                box, score, preview_box = tracking_result(tracker, image, args.min_track_score)
                 track_ms = round((monotonic() - t) * 1000, 1)
                 perf.add("track", track_ms)
                 if box is None:
@@ -696,6 +717,9 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                     preview.put("yolo", sample, {
                         "frame": sample.number, "size": [sample.image.shape[1], sample.image.shape[0]],
                         "boxes": boxes, "ms": round(yolo_ms, 1),
+                        "detection_threshold": POSE_CONFIDENCE if gate else args.confidence,
+                        "track_threshold": args.min_track_score,
+                        "ready_time": monotonic(),
                         "phase": "pose" if gate else "detect",
                         **(gate.debug if gate else {}),
                     })
@@ -799,7 +823,10 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
             data = {
                 "frame": count, "size": [image.shape[1], image.shape[0]], "target": 1,
                 "box": output_box, "raw_box": raw_box, "status": obs["state"], "event": last_action,
-                "score": round(score, 3) if score is not None else None,
+                "preview_box": raw_box if restart_filter else preview_box,
+                "score": score if not restart_filter else None,
+                "track_threshold": args.min_track_score,
+                "detection_threshold": POSE_CONFIDENCE if gate else args.confidence,
                 "track_ms": track_ms, "fps": rate(live_times),
                 "yolo_fps": 0.0 if gate else rate(detection_times),
                 "pose_fps": rate(pose_times) if gate else None,
@@ -842,11 +869,12 @@ def argument_parser(description=__doc__):
     parser.add_argument("--model", type=Path, help="Override the automatic YOLO model selection.")
     parser.add_argument("--video", type=Path)
     parser.add_argument("--port", type=int, default=8765)
+    add_args(parser)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--yolo-threads", type=int, default=1)
     parser.add_argument("--pose-threads", type=int,
                         help="Pose ORT threads, defaults to --yolo-threads; tune independently")
-    parser.add_argument("--yolo-nice", type=int, default=0, help="Linux scheduler priority reduction for the YOLO worker.")
+    parser.add_argument("--yolo-nice", type=int, default=None, help="Linux scheduler priority reduction for the YOLO worker.")
     parser.add_argument("--interval", type=float, default=tm.YOLO_INTERVAL, help="YOLO interval while looking for target 1.")
     parser.add_argument("--locked-interval", type=float, default=tm.YOLO_LOCKED_INTERVAL, help="YOLO interval while NanoTrack has a valid box.")
     parser.add_argument("--confidence", type=float, default=.40)
@@ -877,6 +905,8 @@ def parse_args(parser):
     args = parser.parse_args()
     if args.model is None:
         args.model = MODELS / default_model_name(args.rotate)
+    if args.yolo_nice is None:
+        args.yolo_nice = int(args.camera_backend == "mozi" and not args.video)
     if args.pose_threads is None:
         args.pose_threads = args.yolo_threads
     if args.wave_gap is None:
@@ -922,6 +952,7 @@ def parse_args(parser):
 def main():
     parser = argument_parser()
     args = parse_args(parser)
+    configure_cpus(parser, args)
     try:
         run(args)
     except KeyboardInterrupt:

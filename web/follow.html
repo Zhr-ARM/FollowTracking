@@ -46,7 +46,7 @@ input[type=range]{accent-color:#68daba;width:100%}#heightLine{margin-top:12px}
 @media(max-width:560px){#panel{grid-template-columns:1fr}#panel>div+div{border:0;border-top:1px solid #283746}#action{font-size:24px}h1{font-size:17px}pre{font-size:12px}}
 </style></head>
 <body><main>
-<header><h1>Mozi  /  视觉跟随</h1><a style="color:#72e9ba" href="/sim" target="_blank" rel="noopener">闭环仿真 ↗</a><span id="conn">正在连接</span><span id="source"></span></header>
+<header><h1>Mozi  /  视觉调试</h1><a id="home" style="color:#72e9ba" href="/">跟随总览</a><a style="color:#72e9ba" href="/sim" target="_blank" rel="noopener">闭环仿真 ↗</a><span id="conn">正在连接</span><span id="source"></span></header>
 <article id="panel">
 <div><div class="caption">视觉建议 <span id="frameNo"></span></div>
 <div id="action"><svg id="arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5"><path id="glyph" d="M6 6H18V18H6Z"/></svg><span id="direction">等待数据</span></div>
@@ -158,12 +158,13 @@ async function pull(key){
  }
 }
 const demo=document.body.classList.contains('demo');
+$('home').hidden=demo;
 const symbols={'左转':'M20 12H4M11 5L4 12L11 19','右转':'M4 12H20M13 5L20 12L13 19','前进':'M12 20V4M5 11L12 4L19 11','停止':'M6 6H18V18H6Z'};
 function panel(s){
  const a=s.advice,ok=s.valid&&a&&s.size, action=a?.action;
  const live=!!s.live,band=a?.center??.10;
  $('conn').classList.toggle('hot',live);
- put('conn',s.motion_exited?'运控已退出 · 仅预览':live?'实机模式':s.neutral?'站立预览 · 不行走':demo?'模拟目标 · 不发送':'本地预览 · 不发送');
+ put('conn',s.motion?.demo?'离线演示 · 不连接设备':s.motion_exited?'运控已退出 · 仅预览':live?'实机模式':s.neutral?'站立预览 · 不行走':demo?'模拟目标 · 不发送':'本地预览 · 不发送');
  put('frameNo',s.frame==null?'':'#'+s.frame);
  put('direction',action||'等待数据');put('reason',a?.reason||'未收到建议');
  $('glyph').setAttribute('d',symbols[action]||symbols['停止']);
@@ -175,12 +176,12 @@ function panel(s){
   put('ratio',(s.height_ratio*100).toFixed(1)+'%');
   $('slider').style.left=(1-x)*50+'%';$('heightPin').style.left=s.height_ratio*100+'%';
  }else{put('error','—');put('ratio','—')}
- put('heightLabel',a?.go?'框高 · 停步 ≥ '+Math.round(a.go*100)+'%':'预测框高度占比');
+ put('heightLabel',s.motion?.height!=null?'预测框高 · 控制采用 '+(100*s.motion.height).toFixed(1)+'%':a?.go?'框高 · 停步 ≥ '+Math.round(a.go*100)+'%':'预测框高度占比');
  put('centerText','中心 ±'+band.toFixed(2));$('zone').style.width=100*band+'%';$('zone').style.left=50*(1-band)+'%';
- put('requestLabel',demo?'建议请求':'视觉建议请求');put('mode',s.motion_exited?'不再发送':live?'受实机检查约束':'仅计算');
- put('route',a?'POST /api/command':'等待数据');
- put('payload',a?JSON.stringify(a.body).replace(/,/g,', '):'—');
- put('sent',live?'运控线程 · '+(s.sent||'等待状态'):s.neutral?'启动时已确认 neutral。此页不发送速度指令，当前使能状态请看板载控制页。': '实机另需 GET /api/status 和 POST /api/mode {"mode":"walk"}。本地仅预览。');
+ put('requestLabel',demo?'建议请求':'适配器输出');put('mode',s.motion_exited?'不再发送':live?'受实机检查约束':'仅计算');
+ put('route',a?.body?'POST /api/command':'等待数据');
+ put('payload',a?.body?JSON.stringify(a.body).replace(/,/g,', '):'—');
+ put('sent',s.motion?.demo?'演示仅提供目标框，图像来自实际相机模式。':live?'运控线程 · '+(s.sent||'等待状态'):s.neutral?'启动时已确认 neutral。此页不发送速度指令，当前使能状态请看板载控制页。': '实机另需 GET /api/status 和 POST /api/mode {"mode":"walk"}。本地仅预览。');
 }
 function guides(s){
  const w=layer.width,h=layer.height,b=s.advice?.center??.10;

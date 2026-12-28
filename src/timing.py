@@ -32,7 +32,12 @@ BOX_TIMEOUT = 3.0  # 网页保留最后框的时间，不允许据此运动
 # 4. 运动控制
 # ==============================
 
-CONTROL_PERIOD = 0.08  # 与 Mozi 工作台的 80 ms 指令心跳一致
+CONTROL_PERIOD = 0.05  # 20 Hz，错过周期后跳过，不补发
+STATUS_PERIOD = 0.10  # 独立状态线程
+STATUS_MAX_AGE = 0.25  # 从状态请求开始计时
+PREWALK_WAIT = 1.0  # 仅尚未请求 walk 时等待状态恢复，全程禁止下发，超时取消启动
+COMMAND_TIMEOUT = 0.12  # 单次速度 POST socket 超时
+CONTROL_MAX_GAP = 0.25  # 超过此间隔禁止续发非零指令
 OBS_MAX_AGE = 0.50  # 实机真实观测最大年龄，超出发零速
 
 # ==============================
@@ -48,7 +53,7 @@ PARK_WAIT = 0.7  # 退出时发零速后等待时间
 # ==============================
 
 WEB_TIMEOUT = 4.0  # 网页连接写入超时
-WEB_HZ = 30  # 网页数据推送频率
+WEB_HZ = 10  # 网页数据推送频率
 PREVIEW_HZ = 8.0  # follow 图像预览频率
 NATIVE_PREVIEW_HZ = 0  # 独立视觉预览频率，0 不限速
 STATS_INTERVAL = 5.0  # 视觉统计输出周期
