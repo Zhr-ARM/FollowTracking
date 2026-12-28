@@ -8,7 +8,6 @@ from collections import Counter
 from contextlib import redirect_stdout
 import json
 import math
-from pathlib import Path
 import signal
 import sys
 import threading
@@ -17,11 +16,14 @@ import time
 import main_predict as vision
 import motion
 import src.timing as tm
-from control import proposal
+from src.perception import estimate
+from src.session import FollowSession
+from src import dashboard
+from src.gaits import DEFAULT
+from control import TARGET_HEIGHT, YAW_SIGN, YAW_START
 
 clock=time.monotonic
 BOX_TIMEOUT = tm.BOX_TIMEOUT  # 从最后一次可靠观测计时。只影响输出框，不延长控制有效期。
-HERE = Path(__file__).resolve().parent
 
 def display_box(result, anchor, now, horizon):
     """补帧不回写 KF，不更改 valid。外推到上限后只保留最后位置。"""
@@ -50,44 +52,12 @@ def display_box(result, anchor, now, horizon):
     return p, 'coast' if age <= horizon else 'held', age_ms
 
 
-def estimate(sample, now, horizon):
-    """Return a new estimate at now. Never update the source frame or KF."""
-    if sample is None:
-        return dict(kind='estimate', state='waiting', valid=False)
-    obs, raw, box, size, motion, gap = sample
-    age = now - obs['read_mono_s']
-    result = dict(kind='estimate', state=obs['state'], valid=False,
-                  frame=obs['frame'], read_mono_s=obs['read_mono_s'], size=size,
-                  age_ms=round(1000*age, 1), gap_ms=gap, processing_ms=obs['processing_ms'],
-                  read_ms=obs.get('read_ms'), track_ms=obs.get('track_ms'),
-                  raw_box=raw, box=box, pred_box=None, pred_cx=None)
-    if not obs['valid'] or obs['target_id'] != 1 or not box or not raw:
-        return result
-    if not 0 <= age < tm.OBS_MAX_AGE:
-        result['state'] = 'expired'
-        return result
-    # 首帧、滤波器重置或外推越界时，直接使用当前观测，不丢弃目标。
-    p = box
-    vx = vy = 0.
-    if motion and age <= horizon:
-        cx, cy, w, h = (x + v * age for x, v in motion)
-        if (0 <= cx-w/2 < cx+w/2 <= size[0] and 0 <= cy-h/2 < cy+h/2 <= size[1]):
-            p = (cx-w/2, cy-h/2, cx+w/2, cy+h/2)
-            vx, vy = motion[0][1], motion[1][1]
-    x1, y1, x2, y2 = p
-    result.update(valid=True, state='predicted' if p is not box else 'tracking',
-                  pred_box=[round(x, 2) for x in p], pred_cx=round((x1+x2)/2, 2),
-                  pred_ex_left=round(1-(x1+x2)/size[0], 5),
-                  pred_height_ratio=round((y2-y1)/size[1], 5),
-                  verify_age_ms=obs.get('verify_age_ms'),
-                  vx_px_s=round(vx, 2), vy_px_s=round(vy, 2))
-    return result
-
-
 class PredictionOutput:
     """发布定时器与终端写入解耦。输出拥堵时跳过积压的旧估计。"""
     def __init__(self,args):
         self.args=args
+        self.session = FollowSession(args)
+        self.devices = None
         self.gap=args.gap_ms/1000
         self.horizon=args.predict_ms/1000
         self.changed=threading.Condition()
@@ -97,11 +67,11 @@ class PredictionOutput:
         self.report = None
         self.written = 0
         self.skipped = 0
-        self.latest=None
-        self.advice = self.sent = None
+        self.latest=self.raw=None
+        self.sent = None
         self.sample = self.anchor = None
         self.closed=threading.Event()
-        self.worker=threading.Thread(target=self.publish,daemon=True)
+        self.worker=threading.Thread(target=self.publish, name='kf-publish', daemon=True)
         self.sink=args.sink
         self.writer=threading.Thread(target=self.write_latest, name='kf-stdout', daemon=True)
 
@@ -151,6 +121,8 @@ class PredictionOutput:
 
     def close(self):
         self.closed.set()
+        if self.devices:
+            self.devices.close()
         with self.changed:
             self.changed.notify_all()
         if self.worker.ident is not None:
@@ -176,12 +148,26 @@ class PredictionOutput:
                 return None
             data=dict(self.latest)
             if web:
-                data.update(images=dict(self.images),kf_hz=self.valid_rate,
+                data.update(raw_box=self.raw,
+                            raw_height=(self.raw[3]-self.raw[1])/data['size'][1] if self.raw else None,
+                            images=dict(self.images),kf_hz=self.valid_rate,
                             publish_hz=self.rate,write_hz=self.write_rate,skipped=self.skipped,
                             motion_exited=self.motion_exited,p95=self.p95,predict_ms=self.args.predict_ms,
-                            backend=self.args.camera_backend, advice=self.advice,
-                            live=self.args.live, neutral=self.args.neutral, sent=self.sent)
-            return data
+                            backend='模拟' if self.session.demo else self.args.camera_backend,
+                            live=self.args.live or self.session.standby, neutral=self.args.neutral, sent=self.sent)
+        if web:
+            view = self.session.snapshot()
+            data['motion'] = view
+            data['sent'] = self.sent or view['reason']
+            body = view.get('normalized')
+            action = '停止'
+            if body and body['vx']:
+                action = '前进'
+            elif body and body['vtheta']:
+                action = '左转' if view['yaw_sign']*body['vtheta'] > 0 else '右转'
+            data['advice'] = dict(action=action, reason=view['reason'], body=body,
+                                  center=YAW_START, go=TARGET_HEIGHT)
+        return data
 
     def publish(self):
         interval=1./self.args.kf_hz
@@ -208,6 +194,7 @@ class PredictionOutput:
                       box_source=source,box_age_ms=box_age,
                       cx=result.get('pred_cx'),cy=None,vx_px_s=None,vy_px_s=None,
                       ex_left=result.get('pred_ex_left'),height_ratio=result.get('pred_height_ratio'))
+            raw = result.get('raw_box') if result['valid'] else None
             if result['valid']:
                 y1,y2=data['pred_box'][1::2]
                 data.update(cy=round((y1+y2)/2,2),vx_px_s=result['vx_px_s'],
@@ -217,7 +204,8 @@ class PredictionOutput:
                 w, h = data['size']
                 data.update(cx=round((x1+x2)/2,2), cy=round((y1+y2)/2,2),
                             ex_left=round(1-(x1+x2)/w,5), height_ratio=round((y2-y1)/h,5))
-            advice = None if getattr(self.args, 'headless', False) else proposal(result)
+            if not self.session.controllable:
+                self.session.preview_tick(result, t)
             if previous is not None:
                 deltas.append(1000*(t-previous))
                 n+=1
@@ -227,7 +215,7 @@ class PredictionOutput:
             previous=t
             report=t-mark>=tm.KF_STATS_INTERVAL and n>0
             with self.changed:
-                self.latest, self.advice = data, advice
+                self.latest, self.raw = data, raw
                 if report:
                     self.rate=round(n/(t-mark),1)
                     self.write_rate=round((self.written-written_at_mark)/(t-mark),1)
@@ -258,14 +246,48 @@ def three_view(base, output):
             super().put(key, frame, data)
             output.image(key,frame.number)
 
+        def tracking_jpeg(self):
+            # Use the actual detection frame before acquisition, then the tracked
+            # camera frame. A box from another timestamp would drift on motion.
+            live = self.get('live')
+            if live is None:
+                return None
+            frame, status = live
+            candidate = self.get('yolo')
+            if (not any(status.get(k) for k in ('preview_box','box','raw_box'))
+                    and status.get('status') != 'tracking' and candidate and candidate[1].get('boxes')
+                    and candidate[0].number <= frame.number
+                    and frame.time-candidate[1].get('ready_time', candidate[0].time) < 1.0):
+                payload, meta = self.jpeg('yolo')
+                if meta.get('boxes') and meta['frame'] <= frame.number:
+                    return payload, dict(meta, boxes=meta['boxes'][:20], status=status['status'],
+                                         event=status.get('event'), source='detection')
+            payload, meta = self.jpeg('live')
+            return payload, dict(meta, source='tracker')
+
         def handler(self):
+            preview = self
             original = super().handler()
-            page = (HERE / 'web' / 'follow.html').read_bytes()
             class Handler(original):
+                def end_headers(self):
+                    self.send_header('X-Frame-Options', 'DENY')
+                    self.send_header('X-Content-Type-Options', 'nosniff')
+                    super().end_headers()
+
+                def do_POST(self):
+                    dashboard.change(self, output.session, output.devices)
+
                 def do_GET(self):
                     route = self.path.partition('?')[0]
-                    if route in ('/', '/predict'):
-                        return self.send(200, 'text/html; charset=utf-8', page)
+                    if self.path == '/live.jpg?tracking=1':
+                        result = preview.tracking_jpeg()
+                        if result is None:
+                            return self.send(503, 'text/plain', b'Waiting for camera')
+                        return self.send(200, 'image/jpeg', *result)
+                    if route in dashboard.PAGES:
+                        return dashboard.serve_asset(self, route, output.devices)
+                    if route.startswith('/device/'):
+                        return dashboard.device_read(self, route, output.devices)
                     if route in ('/sim','/sim/data'):
                         from simulation import serve
                         return serve(self)
@@ -310,12 +332,26 @@ def three_view(base, output):
 
 def run(args):
     """main_predict owns capture, wave selection, tracking and the KF."""
-    for path in (args.model,) if args.no_wave else (args.model, args.pose_model):
+    paths = (args.model,) if args.no_wave else (args.model, args.pose_model)
+    for path in (() if args.demo else paths):
         if not path.is_file():
             raise SystemExit(f'Missing model: {path}')
     output = PredictionOutput(args)
     controller = None
-    if args.live:
+    if args.demo:
+        from src.demo_board import DemoBoard
+        from src.demo_policy import load_grippers
+        from src.gaits import select
+        try:
+            output.virtual = DemoBoard(output.session, load_grippers())
+            select(output.virtual.profiles, args.policy)
+        except (OSError, ImportError, ValueError, RuntimeError) as exc:
+            raise SystemExit(f'[demo] {exc}') from exc
+    if getattr(args, 'devices', False):
+        from src.devices import DeviceManager
+        output.devices = DeviceManager(output)
+        print('[devices] 设备管理已启用，等待手动连接', file=sys.stderr, flush=True)
+    if output.session.controllable:
         controller = threading.Thread(target=motion.run, args=(output,), name='mozi-motion')
         def interrupt(*_):
             output.closed.set()
@@ -325,43 +361,69 @@ def run(args):
     try:
         if args.neutral or args.live:
             try:
-                motion.ensure_neutral(live=args.live)
+                motion.ensure_neutral(live=args.live, policy=args.policy)
             except Exception as exc:
                 raise SystemExit(f'[motion] 启动中止 · {exc}。请核对实际使能状态，程序不会自动卸力。') from exc
         output.start()
         if controller:
-            print('[motion] LIVE | waiting for a verified target', file=sys.stderr, flush=True)
+            label = 'DEMO' if args.demo else 'WEB-STANDBY' if output.session.standby else 'LIVE'
+            action = 'waiting for target' if output.session.requested else 'waiting for dashboard start'
+            print(f'[motion] {label} | {action}', file=sys.stderr, flush=True)
             controller.start()
 
-        vision.run(args, output.accept, output.gap, three_view(vision.Preview, output))
+        preview = three_view(vision.Preview, output)
+        if args.demo:
+            from src.demo_board import run as run_demo
+            run_demo(output, preview)
+        else:
+            vision.run(args, output.accept, output.gap, preview)
     except (OSError, RuntimeError, ValueError, vision.cv2.error) as exc:
         raise SystemExit(f'Follow: {exc}') from exc
     finally:
         output.close()
         if controller and controller.ident is not None:
             controller.join()
-        if (args.neutral or args.live) and output.worker.ident is not None:
+        if (args.neutral or args.live or output.session.standby) and output.worker.ident is not None:
             print('[motion] 程序结束，不自动卸力。请支撑机身并在板载控制页核对状态。', file=sys.stderr, flush=True)
 
 
 def main():
     parser = vision.argument_parser(__doc__)
-    parser.set_defaults(port=8766, preview_fps=tm.PREVIEW_HZ,
-                        pose_model=vision.MODELS/'yolov8n-pose.onnx')
+    parser.set_defaults(port=8766, preview_fps=tm.PREVIEW_HZ)
     parser.add_argument('--predict',action='store_true',help=argparse.SUPPRESS)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--neutral',action='store_true',help='Enable neutral pose at startup, preview only, no walk')
-    modes.add_argument('--live',action='store_true',help='Enable neutral pose at startup, then follow a verified target')
+    modes.add_argument('--live', action='store_true', help='Enable neutral, await web Start (headless starts automatically)')
+    modes.add_argument('--web-standby', action='store_true',
+                       help='Preview and wait for web control, never enable motors at startup')
+    modes.add_argument('--demo', action='store_true', help='Dashboard with simulated targets and in-memory Mozi, no hardware')
+    parser.add_argument('--devices', action='store_true', help='Enable manual SSH device management on the --demo dashboard')
+    parser.add_argument('--auto-start', action='store_true', help='With --live, start tracking without a web click')
+    parser.add_argument('--policy', default=DEFAULT, help='Velocity policy name or default (omit policy in Mozi API)')
+    parser.add_argument('--yaw-sign', type=int, choices=(-1, 1), default=YAW_SIGN, help='Camera-left to turn sign')
     parser.add_argument('--web-hz',type=int,default=tm.WEB_HZ,help='Web sample rate only')
     parser.add_argument('--predict-ms',type=int,default=round(tm.KF_PREDICT_TIME*1000))
     parser.add_argument('--gap-ms',type=int,default=round(tm.KF_MAX_GAP*1000))
     parser.add_argument('--kf-hz',type=int,default=tm.KF_OUTPUT_HZ)
     args = vision.parse_args(parser)
-    actuate = args.live or args.neutral
+    actuate = args.live or args.neutral or args.web_standby
+    if args.web_standby and args.headless:
+        parser.error('--web-standby requires the dashboard')
     if actuate and (args.camera_backend != 'mozi' or args.video is not None):
-        parser.error('--neutral/--live require --camera-backend mozi and cannot be used with --video')
+        parser.error('--neutral/--live/--web-standby require --camera-backend mozi and cannot be used with --video')
     if min(args.predict_ms, args.gap_ms) < 0 or min(args.kf_hz, args.web_hz) <= 0:
         parser.error('Expected non-negative prediction times and positive output rates')
+    if not all(map(math.isfinite, (args.kf_hz, args.web_hz))):
+        parser.error('Rates must be finite')
+    if args.demo and (args.headless or args.video or args.camera_backend != 'local'):
+        parser.error('--demo is standalone, with a web page and no video or camera')
+    if args.devices and not args.demo:
+        parser.error('--devices requires --demo on the operator workstation')
+    if args.auto_start and not args.live:
+        parser.error('--auto-start requires --live')
+    if args.policy != DEFAULT and not (args.live or args.demo):
+        parser.error('--policy requires --live or --demo')
+    vision.configure_cpus(parser, args)
     args.sink=sys.stdout
     with redirect_stdout(sys.stderr):
         run(args)

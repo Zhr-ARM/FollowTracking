@@ -1,5 +1,9 @@
-"""KF 水平偏差和速度直接生成 Mozi 归一化指令，无历史状态。"""
-from math import isfinite
+"""跟随控制器。旧的无状态 PD 仅用于离线基线对照。"""
+from dataclasses import dataclass
+from math import copysign, isfinite
+
+from src.gaits import Velocity
+from src.timing import CONTROL_PERIOD
 
 KP, KD, KH = .75, .10, 1.2
 CENTER, TARGET_HEIGHT, TOO_CLOSE = .10, .60, .78
@@ -35,3 +39,86 @@ def proposal(d):
     else:
         action, reason = '停止', '保持距离' if d['valid'] else '等待有效目标'
     return dict(action=action, reason=reason, body=body, center=CENTER, go=TARGET_HEIGHT)
+
+
+# The stateless PD above remains available for the original /sim comparison
+# and preview_box. Live, video and dashboard use the controller below.
+# SI caps preserve the old default gait's upper bounds. vy stays zero.
+MAX_LINEAR, MAX_YAW = .060, .225
+ACCEL, YAW_ACCEL = .20, .90
+ALIGN_ENTER, ALIGN_EXIT = .36, .26
+RESUME_HEIGHT = .56
+YAW_START, YAW_STOP = .10, .06
+
+
+@dataclass(frozen=True)
+class Decision:
+    state: str
+    reason: str
+    desired: Velocity = Velocity()
+    limited: Velocity = Velocity()
+
+
+def approach(old, new, bound):
+    return old + min(bound, max(-bound, new-old))
+
+
+class FollowController:
+    """One instance per session. All times are monotonic seconds."""
+    def __init__(self, yaw_sign=YAW_SIGN):
+        self.yaw_sign = yaw_sign
+        self.reset()
+
+    def reset(self):
+        self.seen = False
+        self.first_frame = None
+        self.confirmed = self.align = self.turn = self.hold = False
+        self.brake()
+
+    def brake(self):
+        self.previous = Velocity()
+        self.last = None
+
+    def step(self, target, now, gait):
+        if not target.valid:
+            seen = self.seen
+            self.reset()
+            self.seen = seen
+            return Decision('LOST' if seen else 'WAIT_TARGET', target.reason)
+        if not self.confirmed:
+            if self.first_frame is None or target.frame <= self.first_frame:
+                self.first_frame = target.frame
+                return Decision('LOST' if self.seen else 'WAIT_TARGET', '等待第二帧有效观测')
+            self.confirmed = self.seen = True
+
+        height, e = target.height, abs(target.error)
+        self.hold = height >= (RESUME_HEIGHT if self.hold else TARGET_HEIGHT)
+        self.turn = e >= (YAW_STOP if self.turn else YAW_START)
+        self.align = e >= (ALIGN_EXIT if self.align else ALIGN_ENTER)
+        if height >= TOO_CLOSE or (self.hold and not self.turn):
+            self.brake()
+            why = '目标过近，禁止移动' if height >= TOO_CLOSE else '已到跟随距离，保持位置'
+            return Decision('HOLDING', why)
+
+        # Blend forward and turn. Large errors suppress forward travel.
+        alignment = max(0., min(1., (ALIGN_ENTER-e)/(ALIGN_ENTER-YAW_STOP)))
+        forward = 0. if self.hold or self.align else min(MAX_LINEAR, .60*(TARGET_HEIGHT-height))*alignment
+        yaw = 0.
+        if self.turn:
+            # D may slow down a turn, never reverse it while the error has the same sign.
+            closing = copysign(1., target.error)*target.rate
+            size = min(MAX_YAW, max(0., .90*(e-YAW_STOP) + .075*closing))
+            # Default walk ignores small pure turns after its asymmetric yaw gain.
+            # Ramp through the dead zone only when a correction is still required.
+            if not forward and size > 0 and gait.pure_turn_deadzone:
+                size = max(gait.pure_turn_deadzone+.005, size)
+            yaw = self.yaw_sign * copysign(size, target.error)
+        desired = Velocity(forward, 0., yaw)
+        dt = CONTROL_PERIOD if self.last is None else min(2*CONTROL_PERIOD, max(0., now-self.last))
+        self.last = now
+        # A hold, loss, unsafe board or stop preempts ramping immediately.
+        vx = 0. if not forward else approach(self.previous.vx, forward, ACCEL*dt)
+        angular = approach(self.previous.vtheta, yaw, YAW_ACCEL*dt)
+        self.previous = Velocity(vx, 0., angular)
+        state, reason = ('FOLLOWING', '前进并修正方向' if yaw else '接近目标') if forward else ('ALIGNING', '原地对准目标')
+        return Decision(state, reason, desired, self.previous)
