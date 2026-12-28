@@ -79,7 +79,7 @@ input[type=range]{accent-color:#68daba;width:100%}#heightLine{margin-top:12px}
 <div><label class="slide" for="x">目标中心位置 <b id="xVal"></b></label><input id="x" type="range" min="8" max="92" value="32"></div>
 <div><label class="slide" for="h">目标框高度 <b id="hVal"></b></label><input id="h" type="range" min="5" max="95" value="48"></div>
 <div class="presets"><button data-point="32,48">偏左</button><button data-point="50,48">居中偏远</button><button data-point="68,48">偏右</button><button data-point="50,68">保持距离</button><button data-point="32,83">过近</button><button id="loss">模拟丢失</button></div>
-<div class="fine">居中时框高 ≤52% 启动，达到 60% 停下。框高达到 78% 禁止移动。这里逐次演示首条指令，连续响应见闭环仿真。</div>
+<div class="fine">居中时框高低于 60% 向前，达到 60% 停下。框高达到 78% 禁止移动。这里演示当前指令，连续响应见闭环仿真。</div>
 </article>
 </section>
 <footer><span>终端跳帧 <strong id="skips">—</strong></span><span>终端写出 <strong id="written">—</strong></span><span>输出序号 <strong id="seq">—</strong></span><span>间隔 P95 <strong id="p95">—</strong></span><span>有效预测 <strong id="kf">—</strong></span><span>观测帧号 <strong id="num">—</strong></span><span>帧间隔 <strong id="gap">—</strong></span><span>观测已过 <strong id="age">—</strong></span><span>外推上限 <strong id="limit">—</strong></span><a href="/classic">原双画面</a></footer>
@@ -175,12 +175,12 @@ function panel(s){
   put('ratio',(s.height_ratio*100).toFixed(1)+'%');
   $('slider').style.left=(1-x)*50+'%';$('heightPin').style.left=s.height_ratio*100+'%';
  }else{put('error','—');put('ratio','—')}
- put('heightLabel',a?.go?'框高 · '+(a.body.vx?'停步 ≥ ':'起步 ≤ ')+Math.round(a.go*100)+'%':'预测框高度占比');
- put('centerText',(band<.10?'转停':'起转')+' ±'+band.toFixed(2));$('zone').style.width=100*band+'%';$('zone').style.left=50*(1-band)+'%';
- put('requestLabel',demo?'首条建议请求':'视觉建议请求');put('mode',s.motion_exited?'不再发送':live?'受实机检查约束':'仅计算');
+ put('heightLabel',a?.go?'框高 · 停步 ≥ '+Math.round(a.go*100)+'%':'预测框高度占比');
+ put('centerText','中心 ±'+band.toFixed(2));$('zone').style.width=100*band+'%';$('zone').style.left=50*(1-band)+'%';
+ put('requestLabel',demo?'建议请求':'视觉建议请求');put('mode',s.motion_exited?'不再发送':live?'受实机检查约束':'仅计算');
  put('route',a?'POST /api/command':'等待数据');
  put('payload',a?JSON.stringify(a.body).replace(/,/g,', '):'—');
- put('sent',live?'运控线程 · '+(s.sent||'等待状态'):s.neutral?'启动时已确认 neutral。此页不发送速度指令，当前使能状态请看板载控制页。': '实机另需 GET /api/status 和 POST /api/mode {"mode":"walk"}。本地不检查 ToF 或步态。');
+ put('sent',live?'运控线程 · '+(s.sent||'等待状态'):s.neutral?'启动时已确认 neutral。此页不发送速度指令，当前使能状态请看板载控制页。': '实机另需 GET /api/status 和 POST /api/mode {"mode":"walk"}。本地仅预览。');
 }
 function guides(s){
  const w=layer.width,h=layer.height,b=s.advice?.center??.10;

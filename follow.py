@@ -17,7 +17,7 @@ import time
 import main_predict as vision
 import motion
 import src.timing as tm
-from control import Controller
+from control import proposal
 
 clock=time.monotonic
 BOX_TIMEOUT = tm.BOX_TIMEOUT  # 从最后一次可靠观测计时。只影响输出框，不延长控制有效期。
@@ -99,7 +99,6 @@ class PredictionOutput:
         self.skipped = 0
         self.latest=None
         self.advice = self.sent = None
-        self.preview_control = Controller()
         self.sample = self.anchor = None
         self.closed=threading.Event()
         self.worker=threading.Thread(target=self.publish,daemon=True)
@@ -218,8 +217,7 @@ class PredictionOutput:
                 w, h = data['size']
                 data.update(cx=round((x1+x2)/2,2), cy=round((y1+y2)/2,2),
                             ex_left=round(1-(x1+x2)/w,5), height_ratio=round((y2-y1)/h,5))
-            advice = None if getattr(self.args, 'headless', False) else motion.proposal(
-                result, t, self.preview_control)
+            advice = None if getattr(self.args, 'headless', False) else proposal(result)
             if previous is not None:
                 deltas.append(1000*(t-previous))
                 n+=1

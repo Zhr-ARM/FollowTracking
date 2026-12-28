@@ -32,7 +32,7 @@ summary{cursor:pointer;margin-top:10px}.note{line-height:1.8;margin-top:10px}.no
 <button data-case="base" aria-pressed="true">静止目标</button><button data-case="edge">临界抖动</button>
 <button data-case="late">高延迟</button><button data-case="walk">目标横移</button><button id="reset">恢复默认</button></nav>
 <div class="layout">
-<aside><div id="sliders"></div><p class="note">调整只影响本页。实机默认关闭积分，参数集中在 <b>control.py</b>。</p></aside>
+<aside><div id="sliders"></div><p class="note">调整只影响本页。参数集中在 <b>control.py</b>。</p></aside>
 <section>
 <article>
 <div class="line"><h2>闭环响应</h2><small>12 秒 · 10 Hz · 同一噪声序列</small></div>
@@ -46,15 +46,15 @@ summary{cursor:pointer;margin-top:10px}.note{line-height:1.8;margin-top:10px}.no
 <div class="scroll"><table><thead><tr><th>控制方法</th><th>调节时间</th><th>超调</th><th>反向次数</th><th>末段误差</th><th>启停切换</th><th>最大指令跳变</th></tr></thead><tbody id="metrics"></tbody></table></div>
 <details><summary>如何理解这些数字</summary>
 <p class="note">调节时间取水平误差进入 ±0.10 后持续到实验结束的最早时刻，至少连续 1 秒。超调取越过画面中心的最大反侧误差。反向次数统计非零转向指令换向，末段误差是最后 1 秒的平均绝对水平误差。启停切换统计停止与运动之间的切换，最大指令跳变取相邻时间点两个指令分量变化绝对值中的最大值。</p>
-<p class="note">橙线复现旧版单阈值固定速度建议，不含实机脉冲等待。紫线使用滞回、P 和限速，绿线再加入 D 与可选积分。三组都用延时观测和简化的速度估计。转向响应系数把转向指令映射为画面偏差变化率，前进使框高增加。横移速度为正弦运动的峰值。绿色阴影分别为水平启动阈值内和框高滞回区。视觉噪声以归一化水平误差的标准差表示。</p></details>
+<p class="note">橙线复现旧版单阈值固定速度建议，不含实机脉冲等待。紫线采用 P 控制，绿线加入速度微分项。三组都用延时观测和简化的速度估计。转向响应系数把转向指令映射为画面偏差变化率，前进使框高增加。横移速度为正弦运动的峰值。绿色阴影分别为水平启动阈值内和框高保持区。视觉噪声以归一化水平误差的标准差表示。</p></details>
 </article>
-<p class="note">本页使用假设的一阶惯性模型。仿真不运行目标检测、完整 KF、步态、ToF 和实机保护逻辑，无法直接推算 Mozi 的真实制动距离。</p>
+<p class="note">本页使用假设的一阶惯性模型。仿真不运行目标检测、完整 KF、步态和实机保护逻辑，无法直接推算 Mozi 的真实制动距离。</p>
 </section></div>
 </main>
 <script>
 'use strict';
 const $=id=>document.getElementById(id);
-const names={error:'初始水平偏差',height:'初始框高占比',vision:'视觉延迟 / ms',delay:'指令延迟 / ms',tau:'惯性时间常数 / ms',noise:'视觉噪声 σ',speed:'横移峰值 / 秒',response:'转向响应系数',kp:'转向 Kp',kd:'阻尼 Kd',ki:'积分 Ki',kh:'前进比例 Kh'};
+const names={error:'初始水平偏差',height:'初始框高占比',vision:'视觉延迟 / ms',delay:'指令延迟 / ms',tau:'惯性时间常数 / ms',noise:'视觉噪声 σ',speed:'横移峰值 / 秒',response:'转向响应系数',kp:'转向 Kp',kd:'阻尼 Kd',kh:'前进比例 Kh'};
 const groups={error:'目标',vision:'延迟与运动',kp:'控制增益'};
 const presets={base:{},edge:{error:.06,height:.60,noise:.02},late:{delay:300,vision:300},walk:{speed:.2}};
 const keys=['old','p','tuned'],colors=['#f7aa60','#ad9bff','#52e5c7'];
@@ -67,11 +67,11 @@ function inputs(){
   '<input type="range" id="'+k+'" min="'+lo+'" max="'+hi+'" step="'+step+'" value="'+v+'"></label>').join('');
 }
 function draw(data){
- const methods=['固定速度','滞回 + P',Number($('ki').value)?'自调 PID':Number($('kd').value)?'滞回 + PD':'自调 P'];
+ const methods=['固定速度','P',Number($('kd').value)?'PD':'自调 P'];
  $('legend').innerHTML=methods.map((n,i)=>'<span>'+badge(i,n)+'</span>').join('');
  const rows=keys.map(k=>data[k].rows);
  const range=Math.max(.16,...rows.flatMap(r=>r.map(a=>Math.abs(a[1]))))*1.05;
- const charts=[['水平误差 · 左正右负',-range,range,[-.1,.1]],['框高占比',0,1,[.52,.60]],['转向指令 vtheta',-.34,.34],['前进指令 vx',0,.14]];
+ const charts=[['水平误差 · 左正右负',-range,range,[-.1,.1]],['框高占比',0,1,[.60,.78]],['转向指令 vtheta',-.34,.34],['前进指令 vx',0,.14]];
  const X=t=>62+t*63;
  let svg='<svg viewBox="0 0 842 475" role="img" aria-label="三种跟随控制方法的四组响应曲线">';
  charts.forEach(([name,lo,hi,zone],j)=>{

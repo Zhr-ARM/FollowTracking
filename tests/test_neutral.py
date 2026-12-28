@@ -43,7 +43,7 @@ class Startup(unittest.TestCase):
     def posts(self):
         return [c for c in self.api.call_args_list if c != call('status')]
 
-    def test_ramp_then_stable(self):
+    def test_wait_for_board_ramp(self):
         self.api.side_effect = [OFF, {}, RAMP, status(enabled=False), RAMP] + [status()]*8
         motion.ensure_neutral(live=True)
         self.assertEqual(self.posts(), [ENABLE])

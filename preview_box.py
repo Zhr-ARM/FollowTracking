@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from motion import proposal
+from control import proposal
 
 PAGE = (Path(__file__).parent / 'web/follow.html').read_text(encoding='utf-8')
 PAGE = PAGE.replace('<body>', '<body class="demo">').encode()
@@ -36,7 +36,7 @@ class Handler(BaseHTTPRequestHandler):
                      size=[1000,800], pred_ex_left=round(1-x/500,4), pred_height_ratio=h/800,
                      pred_box=b, raw_box=b, box=b, processing_ms=0, verify_age_ms=0)
             pkt = dict(valid=valid, state=d['state'], size=d['size'], cx=x, cy=400, pred_box=b,
-                       ex_left=d['pred_ex_left'], height_ratio=h/800, advice=proposal(d,0),
+                       ex_left=d['pred_ex_left'], height_ratio=h/800, advice=proposal(d),
                        backend='模拟框', images={}, live=False)
             body, mime = json.dumps(pkt).encode(), 'application/json'
         else:

@@ -1,4 +1,4 @@
-"""不接通设备，模拟 2.4 FPS、输出拥塞、长时间丢帧与 ToF 阻挡。"""
+"""不接通设备，模拟 2.4 FPS、输出拥塞、长时间丢帧与步态恢复。"""
 import io
 import threading
 import time
@@ -10,7 +10,26 @@ from contextlib import redirect_stderr
 import follow
 import main_predict
 import motion
+from control import command, proposal
 from test_neutral import status
+
+
+class DirectControl(unittest.TestCase):
+    def test_pd_uses_kf_velocity_without_ramp_or_history(self):
+        d = dict(valid=True, size=(1000, 1000), raw_box=(200, 100, 600, 500),
+                 pred_height_ratio=.4, pred_ex_left=.2, vx_px_s=100.)
+        left = dict(vx=0., vy=0., vtheta=-.13)
+        self.assertEqual(command(d), left)
+        self.assertEqual(proposal(d)['body'], left)
+        self.assertEqual(command(dict(d, pred_ex_left=0)), dict(vx=.12, vy=0., vtheta=0.))
+        self.assertEqual(command(dict(d, pred_ex_left=-.2, vx_px_s=-100.))['vtheta'], .13)
+        self.assertEqual(command(d), left)
+
+    def test_lost_or_too_close(self):
+        self.assertEqual(command(dict(valid=False)), motion.ZERO)
+        d = dict(valid=True, size=(1000, 1000), raw_box=(100, 0, 500, 800),
+                 pred_height_ratio=.6, pred_ex_left=.4)
+        self.assertEqual(command(d), motion.ZERO)
 
 
 class FollowLoop(unittest.TestCase):
@@ -25,16 +44,14 @@ class FollowLoop(unittest.TestCase):
                 return self.step / 10 + (305 if self.step >= 100 else 0)
 
         clock = Clock()
-        cmds, modes = {}, []
+        cmds, modes, polls = {}, [], []
         output = SimpleNamespace(closed=clock)
         def api(path, body=None):
             if path == 'status':
-                dist = .20 if blocked == 'tof' and 10 <= clock.step < 90 else .8
-                tof = dict(valid=True, age_ms=5, sequence=clock.step, distances_m=[[dist]*8]*8)
+                polls.append(clock.step)
                 return status(mode=modes[-1] if modes else 'neutral', policy_state='running',
                               input_fresh=bool(cmds), requested_velocity=cmds.get(clock.step-1),
-                              walk_ready=not (blocked == 'gait' and 10 <= clock.step < 90),
-                              tof_8x8=tof)
+                              walk_ready=not (blocked == 'gait' and 10 <= clock.step < 90))
             if path == 'command':
                 cmds[clock.step] = body
             if path == 'mode':
@@ -54,9 +71,11 @@ class FollowLoop(unittest.TestCase):
             motion.follow(output)
             park.assert_called_once()
         self.assertEqual(modes,['walk'])
+        self.assertEqual(polls, [0, *range(0, 135, 10)])
+        self.assertEqual(len(cmds), 135)
         self.assertLess(cmds[9]['vtheta'], 0)
         for step in range(10,90):
-            self.assertEqual(cmds[step], motion.command(motion.STOP))
+            self.assertEqual(cmds[step], motion.ZERO)
         self.assertLess(cmds[90]['vtheta'],0)
         self.assertLess(cmds[134]['vtheta'],0)
 
@@ -65,9 +84,6 @@ class FollowLoop(unittest.TestCase):
 
     def test_gait_recovers(self):
         self.simulate('gait')
-
-    def test_long_tof_pause(self):
-        self.simulate('tof')
 
 
 class Publishing(unittest.TestCase):
@@ -101,9 +117,9 @@ class Publishing(unittest.TestCase):
             out.accept(obs, b, b, (1000, 1000), v)
             d = follow.estimate(out.sample, 100.1, .5)
             self.assertEqual(d['pred_box'], list(b))
-            self.assertLess(motion.plan(d, 100.1)[0][1], 0)
+            self.assertLess(command(d)['vtheta'], 0)
             stale = follow.estimate(out.sample, 107, 10)
-            self.assertEqual(motion.plan(stale, 107)[0], motion.STOP)
+            self.assertEqual(command(stale), motion.ZERO)
 
     def test_prediction_horizon_is_not_a_stop_timer(self):
         out = self.output(io.StringIO())
@@ -113,7 +129,7 @@ class Publishing(unittest.TestCase):
         out.accept(obs, b, b, (1000, 1000), [(500, 20), (500, 0), (400, 0), (400, 0)])
         d = follow.estimate(out.sample, 10.3, .1)
         self.assertEqual(d['pred_box'], list(b))
-        self.assertGreater(motion.plan(d, 10.3)[0][0], 0)
+        self.assertGreater(command(d)['vx'], 0)
 
     def test_stalled_terminal(self):
         entered,release=threading.Event(),threading.Event()

@@ -5,17 +5,17 @@ from pathlib import Path
 from random import Random
 from urllib.parse import parse_qs, urlsplit
 
-from control import Controller, Gains, STOP, PERIOD, YAW_SIGN, MAX_W, MAX_V, TURN_ON
+from control import pd, KP, KD, KH, CENTER, STOP, YAW_SIGN, MAX_W, MAX_V
 
 # 默认值、最小、最大、步长。延迟单位 ms。
-DEFAULT = Gains()
+PERIOD = .1  # 网页模拟时间步长，独立于板端心跳
 FIELDS = {
     'error': (.48, -.70, .70, .01), 'height': (.44, .25, .85, .01),
     'vision': (100, 0, 400, 100), 'delay': (100, 0, 500, 100),
     'tau': (220, 20, 800, 20), 'noise': (.008, 0, .06, .002),
     'speed': (0, 0, .4, .02), 'response': (1.6, .4, 3, .1),
-    'kp': (DEFAULT.kp, .1, 2., .05), 'kd': (DEFAULT.kd, 0, .6, .01),
-    'ki': (0, 0, .3, .01), 'kh': (DEFAULT.kh, .2, 2., .1),
+    'kp': (KP, .1, 2., .05), 'kd': (KD, 0, .6, .01),
+    'kh': (KH, .2, 2., .1),
 }
 
 
@@ -30,7 +30,6 @@ def baseline(e, h):
 
 def run(p, gains):
     rng = Random(42)
-    c = Controller(gains) if gains else None
     see, act = round(p['vision']/100), round(p['delay']/100)
     alpha = 1 - math.exp(-1000*PERIOD/p['tau'])
     e, distance = p['error'], 1/p['height']
@@ -49,9 +48,9 @@ def run(p, gains):
             # 一阶速度估计补偿视觉延迟。两组使用相同的估计、噪声和运动模型。
             x += rate*PERIOD*see
             if abs(x) > 1:
-                u = c.reset() if c else STOP
+                u = STOP
             else:
-                u = c.step(x,r,rate,t) if c else baseline(x,r)
+                u = pd(x, rate, r, **gains) if gains else baseline(x, r)
         commands.append(u)
         rows.append([round(a,5) for a in (t, e, h, *u)])
         vx, w = commands[i-act] if i >= act else STOP
@@ -64,7 +63,7 @@ def run(p, gains):
 
 def metrics(rows, moving):
     err = [r[1] for r in rows]
-    last_out = max((i for i,e in enumerate(err) if abs(e)>TURN_ON), default=-1)
+    last_out = max((i for i,e in enumerate(err) if abs(e)>CENTER), default=-1)
     turns = [math.copysign(1,r[4]) for r in rows if r[4]]
     switches = sum((a[3:] == [0,0]) != (b[3:] == [0,0]) for a,b in zip(rows,rows[1:]))
     peak = max(max(abs(a[j]-b[j]) for j in (3,4)) for a,b in zip(rows,rows[1:]))
@@ -81,9 +80,9 @@ def compare(params):
         if not lo <= x <= hi:
             raise ValueError(k)
         p[k] = x
-    gains = Gains(kp=p['kp'], kd=p['kd'], kh=p['kh'], ki=p['ki'])
+    gains = {k: p[k] for k in ('kp', 'kd', 'kh')}
     return {'fields':FIELDS, 'old':run(p, None),
-            'p':run(p, Gains(kp=gains.kp, kd=0, kh=gains.kh)), 'tuned':run(p, gains)}
+            'p':run(p, dict(gains, kd=0)), 'tuned':run(p, gains)}
 
 
 def serve(handler):

@@ -1,65 +1,37 @@
-"""视觉伺服。只计算指令，不访问相机、网络或机器人。"""
-from dataclasses import dataclass
-from math import copysign, isfinite
-import src.timing as tm
+"""KF 水平偏差和速度直接生成 Mozi 归一化指令，无历史状态。"""
+from math import isfinite
 
-STOP = (0.0, 0.0)
-PERIOD = tm.CONTROL_PERIOD
-YAW_SIGN = -1
-TURN_ON, TURN_OFF = 0.10, 0.04
-GO_ON, GO_OFF, TOO_CLOSE = 0.52, 0.60, 0.78
-MAX_V, MAX_W = 0.12, 0.30
-ACC_V, ACC_W = 0.30, 0.80
+KP, KD, KH = .75, .10, 1.2
+CENTER, TARGET_HEIGHT, TOO_CLOSE = .10, .60, .78
+MAX_V, MAX_W, YAW_SIGN = .12, .30, -1
+STOP = (0., 0.)
 
-@dataclass(frozen=True)
-class Gains:
-    kp: float = 0.75
-    kd: float = 0.10
-    kh: float = 1.2
-    ki: float = 0.0
 
-def ramp(old, target, limit):
-    return round(old + max(-limit, min(limit, target-old)), 5)
-
-class Controller:
-    def __init__(self, gains=Gains()):
-        self.gains = gains
-        self.reset()
-
-    def reset(self):
-        self.last = STOP
-        self.integral = 0.
-        self.time = None
+def pd(error, rate, height, kp=KP, kd=KD, kh=KH):
+    if not (-1 <= error <= 1 and isfinite(rate) and 0 < height < TOO_CLOSE):
         return STOP
+    if abs(error) >= CENTER:
+        yaw = YAW_SIGN * (kp * error + kd * rate)
+        return 0., max(-MAX_W, min(MAX_W, yaw))
+    return max(0., min(MAX_V, kh * (TARGET_HEIGHT - height))), 0.
 
-    def step(self, error, height, rate, now):
-        if (not all(map(isfinite, (error, height, rate, now))) or
-                abs(error) > 1 or not 0 < height < TOO_CLOSE):
-            return self.reset()
-        if self.time is not None and now < self.time:
-            return self.reset()
-        v, w = self.last
-        turn = abs(error) > TURN_OFF if w else abs(error) >= TURN_ON
-        go = height < GO_OFF if v else height <= GO_ON
-        dt = PERIOD if self.time is None else min(tm.CONTROL_MAX_DT, now-self.time)
-        if self.last == STOP:
-            dt = min(dt, PERIOD)
-        self.time = now
-        g = self.gains
-        if not (turn or go):
-            self.integral = 0.
-            self.last = STOP
-        elif turn:
-            p = g.kp * error
-            d = max(-abs(p)*.65, min(abs(p)*.65, g.kd*rate))
-            if w * error * YAW_SIGN < 0:
-                self.integral = 0.
-            if g.ki and abs(p+d+self.integral) < MAX_W:
-                self.integral = max(-.04, min(.04, self.integral+g.ki*error*dt))
-            target = YAW_SIGN * copysign(min(MAX_W, abs(p+d+self.integral)), error)
-            self.last = (0., ramp(w, target, ACC_W*dt))
-        else:
-            self.integral = 0.
-            target = min(MAX_V, max(.025, g.kh*(GO_OFF-height)))
-            self.last = (ramp(v, target, ACC_V*dt), 0.)
-        return self.last
+
+def command(d):
+    vx, yaw = STOP
+    if d['valid']:
+        w, h = d['size']
+        height = max(d['pred_height_ratio'], (d['raw_box'][3] - d['raw_box'][1]) / h)
+        vx, yaw = pd(d['pred_ex_left'], -2 * d.get('vx_px_s', 0.) / w, height)
+    return dict(vx=round(vx, 5), vy=0., vtheta=round(yaw, 5))
+
+
+def proposal(d):
+    body = command(d)
+    if body['vtheta']:
+        action = '左转' if body['vtheta'] * YAW_SIGN > 0 else '右转'
+        reason = '按水平偏差和速度转向'
+    elif body['vx']:
+        action, reason = '前进', '按框高接近目标'
+    else:
+        action, reason = '停止', '保持距离' if d['valid'] else '等待有效目标'
+    return dict(action=action, reason=reason, body=body, center=CENTER, go=TARGET_HEIGHT)
