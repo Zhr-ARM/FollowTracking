@@ -347,7 +347,7 @@ def run(args):
 def main():
     parser = vision.argument_parser(__doc__)
     parser.set_defaults(port=8766, preview_fps=tm.PREVIEW_HZ,
-                        pose_model=vision.MODELS/'yolov8n-pose_u8s8_conv_qdq.onnx')
+                        pose_model=vision.MODELS/'yolov8n-pose.onnx')
     parser.add_argument('--predict',action='store_true',help=argparse.SUPPRESS)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--neutral',action='store_true',help='Enable neutral pose at startup, preview only, no walk')

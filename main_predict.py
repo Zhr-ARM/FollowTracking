@@ -842,11 +842,11 @@ def argument_parser(description=__doc__):
     parser.add_argument("--model", type=Path, help="Override the automatic YOLO model selection.")
     parser.add_argument("--video", type=Path)
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--threads", type=int, default=3)
+    parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--yolo-threads", type=int, default=1)
     parser.add_argument("--pose-threads", type=int,
                         help="Pose ORT threads, defaults to --yolo-threads; tune independently")
-    parser.add_argument("--yolo-nice", type=int, default=7, help="Linux scheduler priority reduction for the YOLO worker.")
+    parser.add_argument("--yolo-nice", type=int, default=0, help="Linux scheduler priority reduction for the YOLO worker.")
     parser.add_argument("--interval", type=float, default=tm.YOLO_INTERVAL, help="YOLO interval while looking for target 1.")
     parser.add_argument("--locked-interval", type=float, default=tm.YOLO_LOCKED_INTERVAL, help="YOLO interval while NanoTrack has a valid box.")
     parser.add_argument("--confidence", type=float, default=.40)
