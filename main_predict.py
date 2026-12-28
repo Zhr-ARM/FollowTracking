@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 import sys
 from threading import Lock, Thread, get_native_id
-from time import monotonic, sleep
+from time import monotonic, sleep, process_time
 from urllib.parse import urlsplit
 
 import cv2
@@ -54,6 +54,10 @@ class Performance:
         self.events = {}
         self.frames = self.tracked = self.yolos = self.peak_bytes = 0
         self.first = None
+        # 新增：性能监控
+        self.last_cpu = process_time()
+        self.last_frames = 0
+        self.last_yolos = 0
 
     def add(self, name, value):
         if value is not None:
@@ -68,6 +72,50 @@ class Performance:
         now = monotonic()
         if not final and (not self.period or now - self.last < self.period):
             return
+
+                # ========== 性能监控 ==========
+        dt = max(now - self.last, 1e-6)
+        cpu_now = process_time()
+
+        # 当前进程 CPU 占用率
+        cpu = (cpu_now - self.last_cpu) / dt * 100
+
+        # 当前周期实际帧率
+        fps = (self.frames - self.last_frames) / dt
+        yolo_fps = (self.yolos - self.last_yolos) / dt
+
+        # 内存占用和线程数量
+        memory = peak_memory = threads = 0
+        try:
+            with open("/proc/self/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        memory = int(line.split()[1]) / 1024
+                    elif line.startswith("VmHWM:"):
+                        peak_memory = int(line.split()[1]) / 1024
+                    elif line.startswith("Threads:"):
+                        threads = int(line.split()[1])
+        except OSError:
+            pass
+
+        # 更新统计基准
+        self.last_cpu = cpu_now
+        self.last_frames = self.frames
+        self.last_yolos = self.yolos
+
+        # 单独打印性能信息
+        print(
+            f"[PERF] CPU={cpu:.1f}% | "
+            f"RAM={memory:.1f}MiB | "
+            f"Peak={peak_memory:.1f}MiB | "
+            f"Threads={threads} | "
+            f"FPS={fps:.1f} | "
+            f"YOLO={yolo_fps:.2f}Hz",
+            file=sys.stderr,
+            flush=True
+        )
+        # ==============================
+        
         self.last = now
         elapsed = max(now - self.start, 1e-6)
         stats = dict(kind="summary" if final else "stats", frames=self.frames,
