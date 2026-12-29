@@ -33,6 +33,122 @@ class EnableReview(TestCase):
                                              mcu_sample_us=1760010615,
                                              mcu_diagnostic=dict(fault_names=['host_watchdog'])))
 
+    def calibration_timeout(self):
+        self.board.update(fault='Calibration heartbeat expired',
+                          calibration_acknowledged=False,
+                          fault_details=dict(reason='Calibration heartbeat expired',mode='calibrate',
+                                             calibration_heartbeat_age_ms=1512.2),
+                          projected_gravity=[-.9,.1,-.35])
+
+    def test_historical_calibration_stop_needs_only_manual_neutral(self):
+        self.calibration_timeout()
+        raw = dict(self.board)
+        for _ in range(2):
+            v = self.read()
+            self.assertTrue(v['can_neutral'])
+            self.assertFalse(v['can_start'] or v['confirm_disarm_id'] or v['neutral_reason'])
+            self.assertEqual(v['board']['previous_stop'], raw['fault'])
+            self.assertEqual(v['board']['fault'], '')
+        self.link.power.assert_not_called()
+        self.c.command('neutral', self.link.ip)
+        self.link.power.assert_called_once_with('neutral')
+        self.assertEqual(self.board, raw)
+        self.assertEqual(self.read()['pending'], 'neutral')
+        self.board.update(fault='', mode='neutral', enabled=True, neutral_remaining_s=0.)
+        v = self.read()
+        self.assertFalse(v['pending'] or v['board']['previous_stop'] or v['can_neutral'])
+        self.link.power.assert_called_once_with('neutral')
+        self.link.control.assert_not_called()
+
+    def test_previous_calibration_stop_without_vision(self):
+        self.calibration_timeout()
+        self.link.event.side_effect = NotListening()
+        self.assertTrue(self.read()['can_neutral'])
+        self.c.command('neutral', self.link.ip)
+        self.link.power.assert_called_once_with('neutral')
+        self.link.control.assert_not_called()
+
+    def test_only_completed_calibration_with_current_health_qualifies(self):
+        self.calibration_timeout()
+        self.assertTrue(self.read()['can_neutral'])
+        for change in (dict(mode='calibrate'), dict(enabled=True),
+                       dict(calibration_acknowledged=True), dict(calibration_acknowledged=None),
+                       dict(healthy=False), dict(health_blockers=['mcu_fault']),
+                       dict(fault='Emergency stop'), dict(fault='Safety fault: mcu_fault'),
+                       dict(fault='Calibration heartbeat expired (other)'),
+                       dict(imu_sample_fresh=False), dict(feedback_degraded=True),
+                       dict(battery_min_v=6.5), dict(servo_max_temp_c=72),
+                       dict(input_fresh=True),dict(service_pending={'id':7})):
+            with self.subTest(change=change):
+                self.link.status.return_value = dict(self.board, **change)
+                self.assertFalse(self.read()['can_neutral'])
+                with self.assertRaises(ValueError):
+                    self.c.command('neutral', self.link.ip)
+        self.link.power.assert_not_called()
+
+    def test_active_fault_after_render_cancels_calibration_recovery(self):
+        self.calibration_timeout()
+        self.assertTrue(self.read()['can_neutral'])
+        self.board.update(healthy=False,health_blockers=['feedback_timeout'])
+        with self.assertRaisesRegex(ValueError,'feedback_timeout'):
+            self.c.command('neutral', self.link.ip)
+        self.link.power.assert_not_called()
+
+    def test_one_action_reads_once_and_never_starts_motion(self):
+        from threading import Barrier
+        pair = Barrier(2, timeout=1)
+        self.link.status.side_effect = lambda: (pair.wait(), self.board)[1]
+        self.link.event.side_effect = lambda: (pair.wait(), dict(live=True, motion=self.motion))[1]
+        self.link.reset_mock()
+        self.c.command('neutral', self.link.ip)
+        self.link.status.assert_called_once()
+        self.link.event.assert_called_once()
+        self.link.power.assert_called_once_with('neutral')
+        with self.assertRaises(ValueError):
+            self.c.command('neutral', self.link.ip)
+        self.link.power.assert_called_once_with('neutral')
+        self.link.control.assert_not_called()
+
+    def test_neutral_reports_all_reasons_and_does_not_parse_gaits(self):
+        self.board.update(battery_min_v=6.9, projected_gravity=[.9, .5, 0.], policies=[None])
+        view = self.read()
+        self.assertNotIn('机身未直立', view['neutral_reason'])
+        self.assertIn('电压异常', view['neutral_reason'])
+        self.assertFalse(view['can_neutral'] or view['can_start'])
+        self.board.update(battery_min_v=7.8, projected_gravity=[0., 0., -1.])
+        self.assertTrue(self.read()['can_neutral'])
+        self.c.command('neutral', self.link.ip)
+        self.link.power.assert_called_once_with('neutral')
+
+    def test_tilted_neutral_is_allowed_but_walking_is_not(self):
+        from motion import start_blocker
+        self.board.update(projected_gravity=[-.84, .2, -.5])
+        self.assertTrue(self.read()['can_neutral'])
+        self.c.command('neutral', self.link.ip)
+        self.link.power.assert_called_once_with('neutral')
+        self.board.update(mode='neutral', enabled=True, walk_ready=True, walk_blockers=[])
+        self.assertIn('机身未直立', start_blocker(self.board))
+
+    def test_takeover_only_reserves_a_stationary_channel(self):
+        self.board.update(mode='neutral', enabled=True, input_fresh=True,
+                          velocity_owner='external',requested_velocity=dict(vx=.2,vy=0,vtheta=0))
+        self.assertTrue(self.read()['can_takeover'])
+        with self.assertRaises(ValueError):
+            self.c.command('takeover', '192.0.2.40')
+        self.c.command('takeover',self.link.ip)
+        self.link.takeover.assert_called_once_with()
+        self.link.power.assert_not_called()
+        self.link.control.assert_not_called()
+        self.board.update(velocity_owner='reserved',input_fresh=False)
+        self.assertFalse(self.read()['pending'])
+        for changes in (dict(mode='walk'),dict(mode='disarmed', enabled=False),
+                        dict(joint_test={'id':2}), dict(service_pending='gains'),dict(held_joints=[3])):
+            self.link.status.return_value = dict(self.board,velocity_owner='external',**changes)
+            self.assertFalse(self.read()['can_takeover'])
+        self.link.status.return_value = dict(self.board,velocity_owner='external')
+        self.motion['running']=True
+        self.assertFalse(self.read()['can_takeover'])
+
     def test_model_unavailable_does_not_disable_standing(self):
         del self.board['policies']
         view = self.read()
@@ -54,7 +170,7 @@ class EnableReview(TestCase):
             view = self.read()
             self.assertIn('mcu_fault', view['neutral_reason'])
             self.assertIn('主机看门狗超时', view['neutral_reason'])
-            self.assertIn('机身未直立', view['neutral_reason'])
+            self.assertNotIn('机身未直立', view['neutral_reason'])
             self.assertFalse(view['can_neutral'] or view['confirm_disarm_id'])
         self.link.power.assert_not_called()
         self.link.control.assert_not_called()
@@ -129,7 +245,7 @@ class EnableReview(TestCase):
 
     def test_recheck_at_command_time(self):
         for changes in (dict(input_fresh=True), dict(input_fresh=None), dict(imu_sample_fresh=False),
-                        dict(projected_gravity=[0, 0, -.91]), dict(hardware_ready=False),
+                        dict(hardware_ready=False),
                         dict(health_blockers=['mcu_fault']), dict(fault='Emergency stop'),
                         dict(active_velocity_policy='walk'), dict(servo_errors=[dict(id=4, recent=[2])]),
                         dict(battery_min_v=6), dict(servo_max_temp_c=77), dict(enabled=True)):

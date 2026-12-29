@@ -15,6 +15,7 @@ RUNTIME = 1024
 # independent neutral posture and an explicit dashboard start. Neither arms.
 PREVIEW = ('cd /home/arduino/project/camera/TrackingFollow || exit 1; '
            'set --; if grep -Fq -- "--web-standby" follow.py; then set -- --web-standby; fi; '
+           'if grep -Fq -- "--yaw-sign" follow.py; then set -- "$@" --yaw-sign 1; fi; '
            'exec /opt/mozi_venv/bin/python -B follow.py "$@" --camera-backend mozi '
            '--camera 1 --rotate 270 --half-res --port 8766 >/dev/null 2>&1')
 
@@ -104,7 +105,7 @@ class RobotLink:
                 with HTTPResponse(channel) as response:
                     response.begin()
                     if response.status != 200:
-                        if path == '/api/mode' and response.status in (400,409,422):
+                        if path in ('/api/mode', '/api/follow/takeover') and response.status in (400,409,422):
                             refusal = json.loads(response.read(4096))
                             if isinstance(refusal,dict) and isinstance(refusal.get('detail'),str):
                                 raise ValueError('板端拒绝操作 · '+refusal['detail'][:240])
@@ -130,7 +131,7 @@ class RobotLink:
                             raise ValueError('识别数据格式错误')
                         keep = ('size','frame','status','phase','source','event','score','track_ms',
                                 'ms','box','raw_box','preview_box','boxes','wave_points','wave_swings',
-                                'wave_gap_reset','detection_threshold','track_threshold')
+                                'wave_gap_reset','wave_required','wave_span','detection_threshold','track_threshold')
                         return raw, {k:info[k] for k in keep if k in info}
                     else:
                         raw = response.read(524289)
@@ -151,6 +152,11 @@ class RobotLink:
 
     def status(self):
         return self._request(RUNTIME, '/api/status')
+
+    def takeover(self):
+        result = self._request(RUNTIME, '/api/follow/takeover', {})
+        if result.get('velocity_owner') != 'reserved':
+            raise ValueError('运控尚未确认接管')
 
     def power(self, mode):
         if mode not in ('neutral','disarmed'):

@@ -76,6 +76,56 @@ class Management(unittest.TestCase):
         self.c.refresh()
         return self.c.snapshot()
 
+    def test_expired_observation_survives_preview_close_in_diagnostics_only(self):
+        self.link.motion.update(state='LOST', running=True, reason='真实观测超时',
+                                yaw_sign=1, status_age_ms=63)
+        self.link.event = Mock(return_value=dict(live=True, motion=self.link.motion, frame=83,
+                                                 state='expired', age_ms=581, gap_ms=411, processing_ms=124))
+        self.c.refresh()
+        view = self.c.snapshot()
+        self.assertEqual(view['yaw_sign'], 1)
+        self.assertEqual(view['timing']['age_ms'], 581)
+        self.assertIn('观测超时', view['last_timeout']['reason'])
+        self.link.event.side_effect = NotListening()
+        self.c.refresh()
+        closed = self.c.snapshot()
+        self.assertEqual(closed['vision'], 'off')
+        self.assertEqual(closed['last_timeout']['frame'], 83)
+        self.assertEqual(closed['last_timeout']['status_age_ms'], 63)
+        self.assertNotIn('timing', closed)
+        self.assertNotIn('yaw_sign', closed)
+        self.assertFalse(self.link.commands)
+
+    def test_timeout_sources_and_reported_override(self):
+        self.link.service = 'live'
+        self.link.motion.update(status_stale=True, status_age_ms=332, yaw_sign=-1)
+        self.c.refresh()
+        view = self.c.snapshot()
+        self.assertIn('板端状态', view['last_timeout']['reason'])
+        self.assertEqual(view['yaw_sign'], -1)
+        self.link.event = Mock(side_effect=ValueError('端口 8766 响应超时或连接中断'))
+        self.c.refresh()
+        self.assertIn('视觉接口', self.c.snapshot()['last_timeout']['reason'])
+        self.assertFalse(self.link.commands)
+        self.assertIn('--yaw-sign 1', PREVIEW)
+
+    def test_group_timeout_by_source_and_keep_first_observed_time(self):
+        self.link.board.update(fault='Safety fault: mcu_fault',
+                               fault_details=dict(blockers=['mcu_fault'],
+                                                  mcu_diagnostic=dict(fault_names=['host_watchdog'])))
+        self.c.refresh()
+        first = self.c.timeout_at
+        self.assertIn('MCU 主机看门狗', self.c.snapshot()['current_timeout'])
+        self.c.refresh()
+        self.assertEqual(self.c.timeout_at, first)
+        self.link.board.update(fault='Safety fault: policy_inference_timeout', fault_details={})
+        self.c.refresh()
+        self.assertIn('策略推理超时', self.c.snapshot()['current_timeout'])
+        self.link.board.update(fault='', mcu_diagnostic=dict(fault_names=['host_watchdog']))
+        self.c.refresh()
+        self.assertFalse(self.c.snapshot()['current_timeout'])
+        self.assertIn('策略推理超时', self.c.snapshot()['last_timeout']['reason'])
+
     def test_preview_does_not_start_motion(self):
         self.assertTrue(self.c.snapshot()['can_launch'])
         view = self.operate('launch')
@@ -123,6 +173,67 @@ class Management(unittest.TestCase):
         self.operate('start', 'walk')
         self.assertEqual(self.link.commands, [('select','walk'),('start','walk')])
         self.assertTrue(self.c.snapshot()['can_stop'])
+
+    def test_command_directions_and_model_gains_use_independent_samples(self):
+        self.link.service = 'live'
+        desired = dict(vx=.3, vy=0., vtheta=-.4)
+        effective = dict(vx=0., vy=0., vtheta=.1)
+        self.link.motion.update(running=True, state='FOLLOWING', desired=desired)
+        sample = dict(model_p=14, model_d=0, live_p=24, live_d=48, model_sample=True, age_s=.2)
+        self.link.board.update(mode='walk', effective_velocity=effective, joints=['hip', 'arm', 'head', 'claw'],
+                               servo_gains=[sample, dict(sample, model_sample=False), dict(sample, age_s=3), {}])
+        self.c.refresh()
+        data = self.c.snapshot()
+        self.assertEqual(data['signals']['desired'], desired)
+        self.assertEqual(data['board']['effective'], effective)
+        self.assertEqual(data['board']['model_gains'], [
+            ['hip',14,0,24,48], ['arm',14,0,None,None], ['head',14,0,None,None]])
+        self.link.board['mode'] = 'neutral'
+        self.c.refresh()
+        self.assertEqual(self.c.snapshot()['board']['model_gains'], [])
+
+    def test_visual_input_preserves_control_frame_independent_of_preview(self):
+        self.link.motion.update(running=True, state='FOLLOWING', frame=27, target_valid=True,
+                                error=.15, rate=-.2, vx_px_s=100., raw=.44, predicted=.42, height=.44)
+        self.link.event=lambda:dict(live=True, frame=28, valid=True, state='tracking', ex_left=-.11,
+                                    raw_height=.49, height_ratio=.48, motion=self.link.motion)
+        self.c.refresh()
+        view=self.c.snapshot()
+        self.assertEqual((view['vision_input']['frame'],view['vision_input']['ex_left']),(28,-.11))
+        sig=view['signals']
+        self.assertTrue(sig['target_valid'])
+        self.assertEqual((sig['frame'],sig['error'],sig['rate'],sig['vx_px_s'],sig['height']),
+                         (27,.15,-.2,100.,.44))
+
+    def test_optional_timing_uses_existing_reads_only(self):
+        self.link.service = 'live'
+        self.link.motion.update(cycle=dict(last=50), gap=dict(last=51))
+        self.link.board.update(control_timing=dict(tx_gap_ms=20, watchdog_events=0),
+                               mcu_diagnostic=dict(fault_count=4, fault_names=['host_watchdog']))
+        self.c.refresh()
+        view = self.c.snapshot()
+        perf = view['performance']
+        self.assertEqual(perf['runtime']['tx_gap_ms'], 20)
+        self.assertEqual(perf['follow_gap']['last'], 51)
+        self.assertEqual(perf['fault_count'], 4)
+        self.assertTrue(view['can_start'])
+        del self.link.board['control_timing']
+        self.c.refresh()
+        self.assertIsNone(self.c.snapshot()['performance']['runtime'])
+        self.assertEqual(self.link.commands, [])
+
+    def test_start_and_model_selection_are_separate(self):
+        self.link.service = 'live'
+        self.link.motion.update(can_select=False, selected='default')
+        self.c.refresh()
+        self.assertFalse(self.c.snapshot()['can_select'])
+        self.assertTrue(self.c.snapshot()['can_start'])
+        with self.assertRaises(ValueError):
+            self.operate('select', 'walk')
+        with self.assertRaises(ValueError):
+            self.operate('start', 'walk')
+        self.operate('start', 'default')
+        self.assertEqual(self.link.commands, [('start', 'default')])
 
     def test_web_standby_allows_model_choice_while_disarmed(self):
         self.link.service = 'live'

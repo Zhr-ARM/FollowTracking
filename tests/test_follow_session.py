@@ -243,6 +243,23 @@ class Writer(unittest.TestCase):
         self.assertEqual(messages, [])
         self.assertEqual(self.posts[-2:], [('command', motion.ZERO),('mode', dict(mode='neutral'))])
 
+    def test_stop_returns_after_fresh_readback_no_fixed_sleep(self):
+        self.walk()
+        self.s.change('stop')
+        def confirm(endpoint, body=None):
+            result = self.request(endpoint, body)
+            if endpoint == 'status':
+                result['input_fresh'] = False
+            return result
+        self.loop.request = confirm
+        def release(_):
+            now = monotonic()
+            self.monitor.latest = now, confirm('status'), registry([])
+        with patch.object(self.monitor, 'is_alive', return_value=True), patch.object(motion, 'sleep', side_effect=release) as pause:
+            self.loop.tick(monotonic())
+        self.assertEqual(pause.call_count, 1)
+        self.assertEqual(self.posts[-2:], [('command', motion.ZERO), ('mode',dict(mode='neutral'))])
+
     def test_ambiguous_park_mode_is_never_retried(self):
         self.walk()
         self.s.change('stop')

@@ -164,7 +164,7 @@ class PredictionOutput:
             if body and body['vx']:
                 action = '前进'
             elif body and body['vtheta']:
-                action = '左转' if view['yaw_sign']*body['vtheta'] > 0 else '右转'
+                action = '左转' if body['vtheta'] > 0 else '右转'
             data['advice'] = dict(action=action, reason=view['reason'], body=body,
                                   center=YAW_START, go=TARGET_HEIGHT)
         return data

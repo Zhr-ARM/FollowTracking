@@ -19,11 +19,14 @@ class DirectControl(unittest.TestCase):
     def test_pd_uses_kf_velocity_without_ramp_or_history(self):
         d = dict(valid=True, size=(1000, 1000), raw_box=(200, 100, 600, 500),
                  pred_height_ratio=.4, pred_ex_left=.2, vx_px_s=100.)
-        left = dict(vx=0., vy=0., vtheta=-.13)
+        left = dict(vx=0., vy=0., vtheta=.13)
         self.assertEqual(command(d), left)
         self.assertEqual(proposal(d)['body'], left)
+        self.assertEqual(proposal(d)['action'], '左转')
         self.assertEqual(command(dict(d, pred_ex_left=0)), dict(vx=.12, vy=0., vtheta=0.))
-        self.assertEqual(command(dict(d, pred_ex_left=-.2, vx_px_s=-100.))['vtheta'], .13)
+        right = dict(d, pred_ex_left=-.2, vx_px_s=-100.)
+        self.assertEqual(command(right)['vtheta'], -.13)
+        self.assertEqual(proposal(right)['action'], '右转')
         self.assertEqual(command(d), left)
 
     def test_lost_or_too_close(self):
@@ -72,13 +75,13 @@ class FollowLoop(unittest.TestCase):
 
         self.assertEqual(modes, ['walk'])
         self.assertEqual(list(cmds), list(range(2, 135)))
-        self.assertLess(cmds[9]['vtheta'], 0)
+        self.assertGreater(cmds[9]['vtheta'], 0)
         for step in range(10, 90):
             self.assertEqual(cmds[step], motion.ZERO)
         if blocked == 'vision':
             self.assertEqual(cmds[90], motion.ZERO)  # reacquire on a second frame
-        self.assertLess(cmds[91]['vtheta'], 0)
-        self.assertLess(cmds[134]['vtheta'], 0)
+        self.assertGreater(cmds[91]['vtheta'], 0)
+        self.assertGreater(cmds[134]['vtheta'], 0)
 
     def test_long_vision_pause(self):
         self.simulate('vision')
@@ -118,7 +121,7 @@ class Publishing(unittest.TestCase):
             out.accept(obs, b, b, (1000, 1000), v)
             d = follow.estimate(out.sample, 100.1, .5)
             self.assertEqual(d['pred_box'], list(b))
-            self.assertLess(command(d)['vtheta'], 0)
+            self.assertGreater(command(d)['vtheta'], 0)
             stale = follow.estimate(out.sample, 107, 10)
             self.assertEqual(command(stale), motion.ZERO)
 

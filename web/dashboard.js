@@ -15,6 +15,45 @@ const policy = name => grippers.get(name) || (name==='default' ? '默认行走 �
 const phases = {IDLE:'待机',WAIT_STATUS:'等待新状态',WAIT_TARGET:'等待目标',WAIT_GAIT:'等待步态',ALIGNING:'原地对准',
   FOLLOWING:'跟随中',HOLDING:'保持距离',LOST:'目标丢失',STOPPING:'停止中',FAULT:'运控异常'};
 const axes = ['vx','vy','vtheta'];
+// Translate physical commands and normalized board requests with the same
+// precision as the speed table. Keep waiting and missing data distinct from zero.
+function directionSigns(v){
+  const values=axes.map((key,i)=>Array.isArray(v)?v[i]:v?.[key]);
+  return values.every(Number.isFinite)?values.map(n=>Math.sign(Number(n.toFixed(4)))):null;
+}
+
+function motionLabel([x,y,w]){
+  if(!x&&!y&&!w)return '■ 停止';
+  if(!x&&!y)return w>0?'↶ 原地左转':'↷ 原地右转';
+  const parts=[];
+  if(x)parts.push(x>0?'前进':'后退');
+  if(y)parts.push(y>0?'左移':'右移');
+  if(w)parts.push(w>0?'左转':'右转');
+  const arrow=x>0?(y>0?'↖':y<0?'↗':'↑'):x<0?(y>0?'↙':y<0?'↘':'↓'):y>0?'←':'→';
+  return arrow+' '+parts.join('＋');
+}
+
+function renderDirection(id,velocity,status){
+  const signs=status?null:directionSigns(velocity);
+  const label=status||(signs?motionLabel(signs):'未知');
+  const value=$(id);
+  show(id,label);
+  const tone=label==='未知'||label==='待机'?'idle':label.includes('停止')?'stop':'moving';
+  if(value.dataset.tone!==tone)value.dataset.tone=tone;
+  const lamps=$(id+'-lamps');
+  if(!lamps)return;
+  const [x,,yaw]=signs||[0,0,0];
+  const lit=[x>0,x<0,yaw>0,yaw<0];
+  for(let i=0;i<lit.length;i++)lamps.children[i].toggleAttribute('data-lit',lit[i]);
+}
+
+function showDirections(prefix,desired,effective,state={}){
+  const status=state.offline||state.motion_exited?'未知':state.stopping?'停止中':
+    state.running===false?'待机':'';
+  renderDirection(prefix+'intent-action',desired,status);
+  renderDirection(prefix+'effective-action',state.offline?null:effective);
+}
+
 const stages = ['控制器期望','平滑后','适配器输出','实际下发','板端回读','板端有效指令','模型斜坡输入'];
 const pipeline = stages.map((title,i)=>{
   const row=$('pipeline').insertRow();
@@ -137,6 +176,9 @@ function render(s){
   show('used',pct(m.height));
   show('age',ms(s.age_ms));
   const values=[m.desired,m.limited,m.normalized,m.sent,stale?null:b.requested,stale?null:b.effective,stale?null:b.ramped];
+  showDirections('',m.desired,stale?null:b.effective,{
+    running:m.controllable?m.running:undefined,stopping:m.stopping,motion_exited:s.motion_exited
+  });
   pipeline.forEach((row,i)=>row.forEach((cell,j)=>{
     const text=fmt(values[i]?.[i===6?j:axes[j]]);
     if(cell.textContent!==text) cell.textContent=text;
@@ -288,6 +330,7 @@ function disconnect(){
   $('simulation').hidden=true;
   $('policy-status').hidden=true;
   for(const id of ['age','raw','pred','used','ready','active','mode','health','offset','frame'])show(id,'—');
+  showDirections('',null,null,{offline:true});
   for(const cell of pipeline.flat())cell.textContent='—';
   for(const cell of cells.values())cell.textContent='—';
   historyData=[];drawCharts();

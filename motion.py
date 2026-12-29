@@ -3,12 +3,14 @@ from collections import deque
 from threading import Event, Thread
 from http.client import HTTPConnection, HTTPException
 import json
+from math import isfinite
+from secrets import token_hex
 import sys
 from time import monotonic, sleep
 
 from control import Decision, FollowController
 from src.cpu import pin
-from src.gaits import DEFAULT, Velocity, registry, select
+from src.gaits import DEFAULT, Velocity, registry, select, velocity_free
 from src.perception import TargetState
 import src.timing as tm
 
@@ -20,7 +22,9 @@ def api(endpoint, body=None):
     conn = HTTPConnection('127.0.0.1', 1024, timeout=timeout)
     try:
         data = None if body is None else json.dumps(body, allow_nan=False)
-        conn.request('GET' if body is None else 'POST', '/api/' + endpoint, data,
+        # Older Mozi servers ignore the optional query and return the full status.
+        path = '/api/status?follow=1' if endpoint == 'status' and body is None else '/api/' + endpoint
+        conn.request('GET' if body is None else 'POST', path, data,
                      {'Content-Type': 'application/json'})
         response = conn.getresponse()
         result = json.load(response)
@@ -35,38 +39,63 @@ def upright(s):
     return -1.01 <= s['projected_gravity'][2] < -.91
 
 
-def check_robot(s):
-    if not s['healthy'] or s['health_blockers'] or s['fault'] or s['runaway_needs_neutral'] or s['feedback_degraded']:
-        raise RuntimeError(f"板端异常 {s['fault'] or s['health_blockers']}")
-    if not s['imu_sample_fresh']:
-        raise RuntimeError('IMU 数据超时')
+def robot_issues(s, *, starting=False, require_upright=True):
+    """One pass over a status snapshot. Keep an active writer's checks distinct from startup."""
+    issues = []
+    if (s.get('healthy') is not True or s.get('health_blockers') != [] or s.get('fault') != ''
+            or s.get('runaway_needs_neutral') is not False or s.get('feedback_degraded') is not False):
+        issues.append(f"板端异常 {s.get('fault') or s.get('health_blockers') or '健康状态不明'}")
+    if s.get('imu_sample_fresh') is not True:
+        issues.append('IMU 数据超时')
     if s.get('run', {}).get('enabled'):
-        raise RuntimeError('跑步模式已开启')
-    if not upright(s):
-        raise RuntimeError('机身未直立')
-    v, temp = s['battery_min_v'], s['servo_max_temp_c']
-    if v is None or not v > s['battery_low_warn_v']:
-        raise RuntimeError(f'电压异常 {v} V')
-    if temp is None or not temp < s['servo_temp_warn_c']:
-        raise RuntimeError(f'舵机温度异常 {temp} °C')
+        issues.append('跑步模式已开启')
+    if require_upright and not upright(s):
+        issues.append('机身未直立')
+    v, temp = s.get('battery_min_v'), s.get('servo_max_temp_c')
+    def valid(value):
+        return type(value) in (int, float) and isfinite(value)
+    if not (valid(v) and valid(s.get('battery_low_warn_v')) and v > s['battery_low_warn_v']):
+        issues.append(f'电压异常 {v} V')
+    if not (valid(temp) and valid(s.get('servo_temp_warn_c')) and temp < s['servo_temp_warn_c']):
+        issues.append(f'舵机温度异常 {temp} °C')
+    if not starting:
+        return issues
+    if not velocity_free(s):
+        issues.append('外部速度输入占用控制权，站立待机时可接管' if s.get('input_fresh') is True
+                      else '未收到速度控制状态')
+    if s.get('active_velocity_policy', 'unknown') is not None:
+        issues.append('当前步态仍在运行' if s.get('active_velocity_policy') else '未收到步态状态')
+    for key, label in (('joint_test', '关节测试'), ('posture_control', '姿态控制'),
+                       ('reach_control', '伸手控制'), ('upper_body_control', '上身控制'),
+                       ('service_pending', '舵机服务'), ('held_joints', '关节保持')):
+        if s.get(key):
+            issues.append(label + '占用中')
+    errors = s.get('servo_errors')
+    if not isinstance(errors, list):
+        issues.append('无法确认舵机告警时效')
+    else:
+        for e in errors:
+            if not isinstance(e, dict) or not isinstance(e.get('recent'), list):
+                issues.append('无法确认舵机告警时效')
+                break
+            if e['recent']:
+                issues.append(f"舵机 ID {e.get('id', '?')} 最近一秒告警 {e['recent']}")
+    return issues
 
 
-def _check_start(s):
-    check_robot(s)
-    if s['input_fresh'] or s['active_velocity_policy'] is not None or any(
-            s.get(k) for k in ('joint_test', 'posture_control', 'reach_control',
-                               'upper_body_control', 'service_pending', 'held_joints')):
-        raise RuntimeError('控制权已占用')
-    for e in s['servo_errors']:
-        if not isinstance(e, dict) or not isinstance(e.get('recent'), list):
-            raise RuntimeError('无法确认舵机告警时效')
-        if e['recent']:
-            raise RuntimeError(f"舵机 ID {e['id']} 最近一秒告警 {e['recent']}")
+def check_robot(s, *, starting=False, require_upright=True):
+    issues = robot_issues(s, starting=starting, require_upright=require_upright)
+    if issues:
+        raise RuntimeError(' · '.join(issues))
+
+
+def _check_start(s, *, require_upright=True):
+    check_robot(s, starting=True, require_upright=require_upright)
 
 
 def ensure_neutral(*, live, policy=DEFAULT):
     s = api('status')
-    _check_start(s)
+    _check_start(s, require_upright=live)
     if live:
         select(registry(s.get('policies', [])), policy)
     if s['mode'] == 'disarmed' and not s['enabled']:
@@ -79,7 +108,7 @@ def ensure_neutral(*, live, policy=DEFAULT):
         s = api('status')
         if s['mode'] != 'neutral':
             raise RuntimeError('已退出 neutral')
-        _check_start(s)
+        _check_start(s, require_upright=live)
         if (s['enabled'] and not s['neutral_remaining_s'] and 'neutral_ramping' not in s['walk_blockers']
                 and (not live or s['walk_ready'])):
             return
@@ -120,7 +149,7 @@ class StatusMonitor(Thread):
                 try:
                     s = self.request('status')
                 except (OSError, RuntimeError, ValueError, HTTPException) as exc:
-                    if not self.session.standby:
+                    if not self.session.standby and not isinstance(exc, TimeoutError):
                         raise
                     with self.session.lock:
                         if (self.session.requested or self.session.stopping) and not isinstance(exc, TimeoutError):
@@ -150,6 +179,7 @@ class StatusMonitor(Thread):
 
 def owns(s, gait, commands):
     return (s['enabled'] and s['mode'] == 'walk' and s['active_velocity_policy'] == gait.policy
+            and s.get('velocity_owner', 'follow') == 'follow'
             and (not s['input_fresh'] or s['requested_velocity'] in commands))
 
 
@@ -164,25 +194,36 @@ class MotionLoop:
         self.history = deque(maxlen=16)
         self.last_tick = None
         self.lost_ownership = self.parking = False
+        self.follow_id = None
         self.pending = None
-        self.waiting_since = None
+        self.entering = False
+        self.zero_due = 0.
 
     def commands_during(self, started):
-        # A GET can overlap multiple POSTs. Include the latest acknowledged
-        # command preceding the read and all commands acknowledged during it.
+        # A timed-out POST may have been applied or dropped. Keep the last
+        # confirmed command as a candidate until the next acknowledged write.
         candidates = [] if self.pending is None else [self.pending]
-        for at, body in reversed(self.history):
+        for at, body, confirmed in reversed(self.history):
             candidates.append(body)
-            if at < started:
+            if confirmed and at < started:
                 break
         return candidates
 
+    def tag(self, body):
+        # Keep the wire identity separate from the three velocity axes in history/UI.
+        return dict(body, follow_id=self.follow_id) if self.follow_id else body
+
     def send(self, body):
         self.pending = body  # A timed-out request may still have been applied.
-        self.request('command', body)
+        try:
+            self.request('command', self.tag(body))
+        except TimeoutError:
+            # Match an overlapping GET even after a subsequent zero is accepted.
+            self.history.append((monotonic(), body, False))
+            raise
         self.pending = None
         at = monotonic()
-        self.history.append((at, body))
+        self.history.append((at, body, True))
         return at
 
     def park(self):
@@ -190,6 +231,16 @@ class MotionLoop:
             return
         # Never retry an ambiguous mode switch from the finally block.
         self.parking = True
+        if self.entering:
+            # Stop can race a lost walk reply. Do not claim an untagged walk.
+            status = self.request('status')
+            if status['mode'] == 'neutral':
+                self.gait = self.follow_id = None
+                self.parking = self.entering = False
+                return
+            if not self.follow_id or not owns(status, self.gait, [ZERO]):
+                self.lost_ownership = True
+                raise RuntimeError('停车时无法确认步态控制权')
         # Stop on our next tick, without waiting for a potentially slow GET.
         # A newly observed different owner must never be overridden.
         sample = self.monitor.latest
@@ -200,42 +251,71 @@ class MotionLoop:
         at = self.send(ZERO)
         self.session.record(Decision('STOPPING', '已请求零速，等待返回站立'),
                             TargetState(False), ZERO, at, at)
-        sleep(tm.PARK_WAIT)
+        # Reuse the live monitor instead of waiting the full parking interval when zero has expired.
+        deadline = at + tm.PARK_WAIT
+        while self.monitor.is_alive():
+            left = deadline - monotonic()
+            if left <= 0:
+                break
+            update = self.monitor.latest
+            if isinstance(update, tuple) and update[0] > at and monotonic()-update[0] < tm.STATUS_MAX_AGE:
+                status = update[1]
+                if not owns(status, self.gait, [ZERO]):
+                    self.lost_ownership = True
+                    raise RuntimeError('停车时控制权已切换')
+                if status['input_fresh'] is False and status['requested_velocity'] == ZERO:
+                    break
+            sleep(min(tm.CONTROL_PERIOD, left))
+        started = monotonic()
         s = self.request('status')
-        if not owns(s, self.gait, [ZERO]) or s['input_fresh']:
+        if monotonic()-started >= tm.STATUS_MAX_AGE:
+            raise StatusExpired('停车确认时板端状态超时')
+        if not owns(s, self.gait, [ZERO]) or s['input_fresh'] is not False or s['requested_velocity'] != ZERO:
             self.lost_ownership = True
             raise RuntimeError('停车后控制权已变化，未切换模式')
         check_robot(s)
-        if not s['walk_ready'] or not s['enabled']:
+        if not s['walk_ready'] or s['walk_blockers'] or not s['enabled']:
             raise RuntimeError('步态未就绪，请核对机器人模式')
-        self.request('mode', {'mode': 'neutral'})
-        self.gait = None
+        self.request('mode', self.tag({'mode': 'neutral'}))
+        self.gait = self.follow_id = None
         self.after = monotonic()
-        self.parking = False
+        self.parking = self.entering = False
         self.history.clear()
         self.last_tick = None
 
     def cycle(self, now):
-        # A transient status delay before the first walk request cannot leave a
-        # velocity in flight. Clear target history and never act on stale data.
-        if self.waiting_since is not None and now-self.waiting_since >= tm.PREWALK_WAIT:
-            self.waiting_since = self.last_tick = None
-            self.controller.reset()
-            self.session.stopped(reason='板端状态持续超时，已取消启动。请检查状态后重新启动跟随。')
-            return
         try:
             self.tick(now)
-            self.waiting_since = None
-        except StatusExpired as exc:
-            if (not self.session.standby or self.gait is not None or self.parking
-                    or self.lost_ownership or self.pending is not None or self.history):
+        except (StatusExpired, TimeoutError) as exc:
+            # Stop / park is an explicit operator action. Never resume or
+            # repeat an ambiguous neutral request from the recovery path.
+            if self.parking or self.lost_ownership:
                 raise
-            self.controller.reset()
-            self.last_tick = None
-            if self.waiting_since is None:
-                self.waiting_since = now
-            self.session.record(Decision('WAIT_STATUS', f'{exc}，等待新状态，未请求行走'),
-                                TargetState(False), ZERO, now)
+            if self.session.intent()[0]:
+                self.pause(exc)
+
+    def pause(self, exc):
+        # Discard the missed tick, its observation and its velocity. A delayed
+        # POST may have reached the board. Only a new status can resolve it.
+        now = monotonic()
+        self.last_tick = None
+        self.controller.lost(TargetState.read(self.output.current(control=True)).frame)
+        if isinstance(exc, TimeoutError):
+            self.after = now
+            reason = '步态确认超时' if self.entering else '速度请求超时'
+        else:
+            reason = str(exc)
+        sent = None
+        # The tagged zero is accepted only for this exact walk session.
+        # Maintain its one-second reservation even when GET is slow. Legacy
+        # endpoints have no such identity, so wait for fresh ownership there.
+        if self.follow_id and self.gait and not self.entering and now >= self.zero_due:
+            self.zero_due = now + tm.CONTROL_MAX_GAP
+            try:
+                sent = self.send(ZERO)
+            except TimeoutError:
+                self.after = monotonic()
+        self.session.record(Decision('WAIT_STATUS', reason), TargetState(False), ZERO, now, sent)
 
     def tick(self, now):
         requested, name, stopping = self.session.intent()
@@ -253,15 +333,23 @@ class MotionLoop:
         sample = self.monitor.read(now)
         if not sample or sample[0] < self.after:
             if now-self.after >= tm.STATUS_MAX_AGE:
-                raise RuntimeError('等待板端确认超时')
+                raise StatusExpired('等待板端确认超时')
             return
         started, s, gaits = sample
+        if self.entering:
+            self.entering = False
+            if s['mode'] == 'neutral':
+                # Still idle. Require new observations before a new walk request.
+                self.gait = self.follow_id = None
+            elif s['mode'] == 'walk' and not self.follow_id:
+                self.lost_ownership = True
+                raise RuntimeError('无法确认旧版板端步态控制权')
         if (self.session.standby and s['mode'] == 'disarmed' and s['enabled'] is False
                 and not s['fault'] and s['healthy'] and not s['health_blockers']
                 and not s['input_fresh'] and s['active_velocity_policy'] is None):
             # An operator has removed torque. Drop our ownership without a
             # parking request, which could otherwise re-enable via neutral.
-            self.gait = self.last_tick = self.pending = None
+            self.gait = self.last_tick = self.pending = self.follow_id = None
             self.controller.reset()
             self.history.clear()
             self.session.stopped(reason='已卸力，跟随已停止')
@@ -279,36 +367,60 @@ class MotionLoop:
         else:
             if s['mode'] != 'neutral' or not s['enabled']:
                 raise RuntimeError('已退出 neutral')
+            if self.session.standby and s.get('velocity_owner') == 'external':
+                # We have not entered walk. Return to standby so the user can
+                # explicitly reserve the channel without restarting the camera.
+                self.last_tick = None
+                self.controller.reset()
+                self.session.stopped(reason='外部正在下发速度，已取消跟随启动。可接管后重新启动。')
+                return
             _check_start(s)
         if not requested:
             return
+        self.zero_due = 0.
         if self.last_tick is None:
             self.session.reset_sender()
         elif now-self.last_tick >= tm.CONTROL_MAX_GAP:
-            raise RuntimeError('运控周期超时')
+            raise StatusExpired('运控周期超时')
         self.last_tick = now
         gait = self.gait or select(gaits, name)
+        expected = self.session.started_spec
+        if expected is not None and gait != expected:
+            if self.gait is None:
+                self.controller.reset()
+                self.last_tick = None
+                self.session.stopped(reason='启动后模型配置已变化，请重新预选再启动')
+                return
+            raise RuntimeError('运行中模型配置发生变化')
         target = TargetState.read(self.output.current(control=True))
         decision = self.controller.step(target, now, gait)
         if not s['walk_ready'] or s['walk_blockers']:
-            self.controller.brake()
+            self.controller.lost(target.frame)
             decision = Decision('WAIT_GAIT', '步态未就绪 · ' + ', '.join(s['walk_blockers']), decision.desired)
         body = gait.normalize(decision.limited)
         if not self.session.intent()[0] or self.output.closed.is_set():
             return
         dispatch = monotonic()
         if dispatch-now >= tm.CONTROL_MAX_GAP:
-            raise RuntimeError('下发前运控周期超时')
+            raise StatusExpired('下发前运控周期超时')
         if dispatch-started >= tm.STATUS_MAX_AGE:
             raise StatusExpired('下发前状态已过期')
         if target.valid and target.age_ms/1000+dispatch-now >= tm.OBS_MAX_AGE:
-            self.controller.reset()
+            self.controller.lost(target.frame)
+            target = TargetState(False, frame=target.frame, state='expired', age_ms=target.age_ms+1000*(dispatch-now))
             decision = Decision('LOST', '下发前观测过期')
             body = ZERO
         sent = None
         if self.gait is None:
             if body != ZERO:
-                self.request('mode', gait.mode())
+                # Older boards and simulations retain the original request format.
+                self.follow_id = token_hex(12) if 'velocity_owner' in s else None
+                try:
+                    self.request('mode', self.tag(gait.mode()))
+                except TimeoutError:
+                    # Do not repeat this mode POST. Resolve its outcome by readback.
+                    self.gait, self.entering = gait, True
+                    raise
                 self.gait = gait
                 self.after = monotonic()
                 self.controller.brake()
