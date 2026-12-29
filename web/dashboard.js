@@ -316,7 +316,7 @@ function drawCamera(){
   if(s.valid && iw===s.size[0] && ih===s.size[1])box(s.pred_box,'#69e3bb',true);
   g.restore();
   show('label',(demo?'模拟目标':('图像 #'+imageMeta.frame))+(s.valid?
-    (same?' · 追踪':' · 最新预测 #'+s.frame):' · 目标无效'));
+    (s.state==='coasting'?' · KF 短时接续 #'+s.frame:same?' · 追踪':' · 最新预测 #'+s.frame):' · 目标无效'));
 }
 function disconnect(){
   online=false;

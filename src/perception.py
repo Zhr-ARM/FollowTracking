@@ -1,8 +1,18 @@
 """Timestamped KF estimates and validated controller inputs."""
 from dataclasses import dataclass
-from math import isfinite
+from math import exp, expm1, isfinite
 
 import src.timing as tm
+
+
+def project(motion, age):
+    """Constant velocity for the first 80 ms, then decay, especially for size."""
+    grace = min(.08, age)
+    tail = age - grace
+    center_dt = grace - .24 * expm1(-tail/.24)
+    size_dt = grace - .10 * expm1(-tail/.10)
+    return tuple(x + v * (center_dt if i < 2 else size_dt)
+                 for i, (x, v) in enumerate(motion))
 
 
 def estimate(sample, now, horizon):
@@ -15,22 +25,32 @@ def estimate(sample, now, horizon):
                   frame=obs['frame'], read_mono_s=obs['read_mono_s'], size=size,
                   age_ms=1000*age, gap_ms=gap, processing_ms=obs['processing_ms'],
                   read_ms=obs.get('read_ms'), track_ms=obs.get('track_ms'),
-                  raw_box=raw, box=box, pred_box=None, pred_cx=None)
+                  raw_box=raw, box=box, pred_box=None, pred_cx=None,
+                  blocked=obs.get('blocked'))
     if not obs['valid'] or obs['target_id'] != 1 or not box or not raw:
         return result
     if not 0 <= age < tm.OBS_MAX_AGE:
         result['state'] = 'expired'
         return result
+    bridge = obs['state'] == 'coasting'
+    if bridge and (not motion or age >= min(horizon, tm.KF_COAST_TIME)):
+        result['state'] = 'lost'
+        return result
     # 首帧、滤波器重置或外推越界时，直接使用当前观测，不丢弃目标。
     p = box
     vx = vy = 0.
     if motion and age <= horizon:
-        cx, cy, w, h = (x + v * age for x, v in motion)
+        cx, cy, w, h = project(motion, age)
         if (0 <= cx-w/2 < cx+w/2 <= size[0] and 0 <= cy-h/2 < cy+h/2 <= size[1]):
             p = (cx-w/2, cy-h/2, cx+w/2, cy+h/2)
-            vx, vy = motion[0][1], motion[1][1]
+            decay = exp(-max(0., age-.08)/.24)
+            vx, vy = motion[0][1]*decay, motion[1][1]*decay
+    if bridge and p is box:
+        result['state'] = 'lost'
+        return result
     x1, y1, x2, y2 = p
-    result.update(valid=True, state='predicted' if p is not box else 'tracking',
+    state = 'coasting' if bridge else 'predicted' if p is not box else 'tracking'
+    result.update(valid=True, state=state,
                   pred_box=[round(x, 2) for x in p], pred_cx=round((x1+x2)/2, 2),
                   pred_ex_left=round(1-(x1+x2)/size[0], 5),
                   pred_height_ratio=round((y2-y1)/size[1], 5),

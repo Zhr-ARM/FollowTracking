@@ -120,10 +120,13 @@ class TrackGuard:
         elif wave and self.misses >= 2:
             self.blocked = "id-unverified"
 
+    def plausible(self, box):
+        return plausible(self.previous, box, self.reference)
+
     def check(self, target, frame, box):
         if self.blocked:
             return
-        if not plausible(self.previous, box, self.reference):
+        if not self.plausible(box):
             self.blocked = "box-jump"
             return
         if frame.time >= self.next_check:

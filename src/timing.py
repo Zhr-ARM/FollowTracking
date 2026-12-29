@@ -27,6 +27,7 @@ WAVE_MIN_DURATION = 0.35  # 挥手动作最短持续时间
 POSE_HZ = 10.0  # Pose 提交频率上限
 KF_MAX_GAP = 1.5  # KF 两次真实有效观测最大间隔，超出重新初始化
 KF_PREDICT_TIME = 0.5  # 仅限制速度外推时长，超出后使用观测框
+KF_COAST_TIME = 0.50  # 已跟随时短暂漏帧的上限，同时受 OBS_MAX_AGE 和 --predict-ms 限制
 KF_OUTPUT_HZ = 20  # 仅控制预测发布，实机取样仍由 CONTROL_PERIOD 独立调度
 BOX_TIMEOUT = 3.0  # 网页保留最后框的时间，不允许据此运动
 

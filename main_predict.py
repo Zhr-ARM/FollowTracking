@@ -297,7 +297,7 @@ class CaptureRate:
 
 
 class OutputKalman:
-    """仅滤波最终输出。四组独立的 [位置, 速度]，单位为像素和秒。
+    """用预测约束 NanoTrack 的输出，绝不把预测写入跟踪器或模板。
 
     x/y 表示中心，w/h 表示框尺寸。采用连续白噪声加速度模型，
     以真实采集间隔离散化。噪声是起始经验值，可用 --kf-noise 调节。
@@ -320,19 +320,34 @@ class OutputKalman:
         a = p00 + 2 * dt * p01 + dt * dt * (p11 + q * dt / 3)
         b = p01 + dt * (p11 + q * dt / 2)
         c = p11 + q * dt
-        r = sigma * sigma
-        s = a + r
-        k0, k1 = a / s, b / s
         pred = x + dt * v
         err = z - pred
+        # A single large innovation should not become the next velocity.
+        # Bound the penalty so sustained real motion can still move the filter.
+        r = sigma * sigma
+        r *= min(6., max(1., err*err / (6.25 * (a+r))))
+        s = a + r
+        k0, k1 = a / s, b / s
         return (pred + k0 * err, v + k1 * err, r * k0, r * k1,
                 max(0.0, c - k1 * b))
+
+    def near_prediction(self, box, stamp, shape):
+        """Allow one suspect size measurement near the predicted person to be skipped."""
+        if self.samples < 2 or self.size != (shape[1], shape[0]):
+            return False
+        dt = stamp - self.t
+        if not 0 < dt < min(tm.KF_COAST_TIME, tm.OBS_MAX_AGE, self.max_gap):
+            return False
+        x, y, w, h = box
+        cx, cy, bw, bh = (a[0] + a[1]*dt for a in self.axes)
+        return (abs(x+w/2-cx) < .32*bw and abs(y+h/2-cy) < .23*bh
+                and .55*bw < w < 1.65*bw and .60*bh < h < 1.50*bh)
 
     def update(self, box, stamp, shape, restart=False):
         if restart:
             self.reset()
         if box is None:
-            # 失去观测时不发布预测框。短暂丢框后按真实间隔更新。
+            # 预测仅由发布端按真实帧时间计算，漏帧不更新 KF。
             return None
         x, y, w, h = map(float, box)
         height, width = shape[:2]
@@ -353,11 +368,11 @@ class OutputKalman:
         self.t, self.size = stamp, size
         axes = []
         for i, value in enumerate(z):
-            sigma = (6 if i < 2 else 10) * scale * self.noise
+            sigma = (13 if i < 2 else 22) * scale * self.noise
             if init:
-                axes.append((value, 0., sigma ** 2, 0., (450 * scale) ** 2))
+                axes.append((value, 0., sigma ** 2, 0., ((160 if i < 2 else 70) * scale) ** 2))
             else:
-                q = ((360 if i < 2 else 230) * scale) ** 2
+                q = ((245 if i < 2 else 105) * scale) ** 2
                 axes.append(self.step(self.axes[i], value, dt, sigma, q))
         self.samples = 1 if init else self.samples + 1
         self.axes = axes
@@ -677,6 +692,7 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
     preview = None if args.headless else preview_class()
     target = None
     guard = TrackGuard()
+    skipped_jump = False
     wave_selected_at = None
     smoother = None if args.no_kalman else OutputKalman(args.kf_noise, kf_gap)
     # 仅在推理期间保存稀疏的回放帧。淘汰旧图像不影响目标或追踪器。
@@ -728,6 +744,8 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                 history.append(frame)
                 perf.peak_bytes = max(perf.peak_bytes, sum(f.image.nbytes for f in history))
             score = box = preview_box = None
+            kf_miss = False
+            was_blocked = guard.blocked
             track_ms = None
             restart_filter = False
             if tracker is not None:
@@ -739,8 +757,19 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                     # 保留 NanoTrack，下一帧仍可恢复；同时立即请求 YOLO 找回。
                     next_detect = 0.
                     guard.next_check = 0.
+                    kf_miss = True
                 else:
-                    guard.check(target, frame, box)
+                    # Suppress one bad scale reading without changing the native
+                    # tracker. A second jump or any identity conflict stays blocked.
+                    if (not guard.blocked and not skipped_jump and smoother is not None
+                            and not guard.plausible(box)
+                            and smoother.near_prediction(box, frame.time, image.shape)
+                            and guard.matches(target, frame, box)):
+                        skipped_jump = kf_miss = True
+                        guard.next_check = 0.
+                    else:
+                        guard.check(target, frame, box)
+                        skipped_jump = False
 
             if future is not None and future.done():
                 age = monotonic() - sample.time
@@ -854,19 +883,32 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
             if guard.blocked:
                 last_action = guard.blocked
                 box = None
-            # 输出与跟踪状态分离，避免滤波结果再次反馈给身份匹配和跟踪校正。
+            if restart_filter:
+                skipped_jump = False
+            elif kf_miss:
+                # Never feed the KF replacement to NanoTrack or YOLO association.
+                box = None
+            # Same-person YOLO corrections are measurements, not new targets.
+            # Only a genuine acquisition or a discontinuity restarts the KF.
             raw_box = tuple(map(int, xyxy(box))) if box is not None else None
             if smoother is None:
                 output_box = raw_box
             else:
                 kf_start = monotonic()
-                output_box = smoother.update(box, frame.time, image.shape, restart_filter)
+                reset_kf = (restart_filter and last_action == "yolo-acquire"
+                            and (was_blocked or not smoother.near_prediction(box, frame.time, image.shape)))
+                output_box = smoother.update(box, frame.time, image.shape, reset_kf)
                 perf.add("kf", (monotonic() - kf_start) * 1000)
             # 只观察最终结果，不修改跟踪器，也不受网页预览限帧影响。
             output_time = monotonic()
             obs = follow_observation(frame, output_box, None if restart_filter else score,
                                      target is not None, verified_at, calibration, output_time)
             if on_result is not None:
+                obs['kf_miss'] = bool(kf_miss and not guard.blocked and box is None
+                                      and smoother is not None and smoother.samples >= 2)
+                obs['blocked'] = guard.blocked
+                if obs['kf_miss'] and preview_box:
+                    obs['candidate_height'] = (preview_box[3]-preview_box[1]) / image.shape[0]
                 # 只发布真实帧快照，预测线程不持有滤波器、图像或跟踪器的引用。
                 motion = None
                 if smoother is not None and smoother.samples >= 2 and output_box is not None:

@@ -160,7 +160,7 @@ if (document.body.hasAttribute('data-devices')) {
     }
     const waiting=usingControl&&s.state==='WAIT_STATUS';
     const tag=offline?'状态过期':!latest?'等待视觉':waiting?'等待板端':
-      valid?'输入有效':state==='expired'?'观测已过期':state==='lost'?'目标丢失':'等待有效目标';
+      valid?(state==='coasting'?'KF 短时接续':'输入有效'):state==='expired'?'观测已过期':state==='lost'?'目标丢失':'等待有效目标';
     show('d-input-state',tag);
     $('d-input-state').dataset.tone=valid&&!waiting?'ok':latest?'warn':'off';
     show('d-input-source',offline||!latest?'':usingControl?'本次速度决策所用数据':'视觉预览 · 未用于跟随');
@@ -173,7 +173,7 @@ if (document.body.hasAttribute('data-devices')) {
     show('d-height-label',(usingControl?'采用框高':'预测框高')+' · 停止线 60%');
     show('d-input-height',pct(used));
     marker('d-height-track',used);
-    show('d-input-boxes','原始框高 '+pct(raw)+' · 预测框高 '+pct(pred));
+    show('d-input-boxes',(state==='coasting'?'上次实测框高 ':'原始框高 ')+pct(raw)+' · 预测框高 '+pct(pred));
     const decision=(phases[s.state]||'跟随控制')+(s.reason?' · '+s.reason:'');
     show('d-input-action',offline?'设备状态已过期':s.motion_exited?'控制已退出 · '+(s.reason||'请检查运控状态'):
       !latest?'等待视觉服务':usingControl||s.stopping?decision:'启动跟随后，这里会显示控制器采用的帧和判断原因。');
@@ -581,7 +581,8 @@ if (document.body.hasAttribute('data-devices')) {
       const score=Number.isFinite(box[5])?' · '+Math.round(box[5]*100)+'%':'';
       outline(box.slice(1,5),'#ffc47c','候选 '+(i+1)+score);
     });
-    const label=tracked?'跟踪中 · ID 1':weak?'跟踪框 · 仅预览':lost?'目标丢失':count?'识别到 '+count+' 人':'未识别到人';
+    const bridge=tracked&&m.source==='kf';
+    const label=bridge?'KF 短时接续':tracked?'跟踪中 · ID 1':weak?'跟踪框 · 仅预览':lost?'目标丢失':count?'识别到 '+count+' 人':'未识别到人';
     const action=tracked?'已锁定目标':weak?'等待重新确认':lost?'正在寻找原目标':m.event==='wave-ambiguous'?'多人挥手，请单人重试':
       waving?(count?'等待挥手选人':'正在识别人形'):'正在检测目标';
     let detail='帧 #'+(m.frame??'—');
@@ -596,7 +597,7 @@ if (document.body.hasAttribute('data-devices')) {
     $('d-detection').dataset.state=tracked?'tracking':lost?'lost':'waiting';
     show('d-rec-state',action);
     show('d-rec-detail',detail);
-    show('d-rec-hint',tracked?'绿色框为锁定位置，蓝色虚线为跟踪原始框。':
+    show('d-rec-hint',bridge?'当前帧未获得可靠原始框，绿色框由最近的真实观测预测。':tracked?'绿色框为锁定位置，蓝色虚线为跟踪原始框。':
       weak?'蓝色虚线表示跟踪器仍能给出位置，此框仅供预览，不参与行走控制。':
       lost?'原目标暂时离开画面，跟随控制器将请求零速并等待重新识别。':
       waving&&m.event==='wave-ambiguous'?'检测到多人同时挥手，请由一人重新挥手。':

@@ -92,7 +92,7 @@ const layer=$('kalman'),ctx=layer.getContext('2d');
 let seen=0,connected=false,epoch=0,dim='';
 const sources={yolo:{},live:{}};
 
-const hint={waiting:'等待目标',lost:'目标丢失',expired:'观测超时',tracking:'已锁定',predicted:'预测中'};
+const hint={waiting:'等待目标',lost:'目标丢失',expired:'观测超时',tracking:'已锁定',predicted:'预测中',coasting:'KF 短时接续'};
 function sizeFor(c,w,h){
  const scale=960/Math.max(w,h),x=Math.round(w*scale),y=Math.round(h*scale);
  if(c.width!==x||c.height!==y){c.width=x;c.height=y}
@@ -218,7 +218,7 @@ function receive(s){
   line(ctx,s.pred_box,[layer.width/s.size[0],layer.height/s.size[1]],s.valid?'#50f3a0':'#f4c575');
   ctx.setLineDash([]);
  }
- const source={coast:'短时外推',held:'保持位置',observed:'观测框',edge:'边界限幅'}[s.box_source];
+ const source={coast:'仅预览 · 外推',held:'仅预览 · 保持',observed:'观测框',edge:'仅预览 · 边界','kf-bridge':'有效预测'}[s.box_source];
  const label=source?source+' · '+ms(s.box_age_ms)+' · '+(hint[s.state]||s.state):(hint[s.state]||s.state);
  put('state',demo?(s.valid?'模拟目标':'模拟丢失'):label);
  $('state').style.color=!s.valid&&source?'#f4c575':'';

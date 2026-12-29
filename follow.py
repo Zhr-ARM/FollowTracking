@@ -16,11 +16,11 @@ import time
 import main_predict as vision
 import motion
 import src.timing as tm
-from src.perception import estimate
+from src.perception import estimate, project
 from src.session import FollowSession
 from src import dashboard
 from src.gaits import DEFAULT
-from control import TARGET_HEIGHT, YAW_SIGN, YAW_START
+from control import TARGET_HEIGHT, TOO_CLOSE, YAW_SIGN, YAW_START
 
 clock=time.monotonic
 BOX_TIMEOUT = tm.BOX_TIMEOUT  # 从最后一次可靠观测计时。只影响输出框，不延长控制有效期。
@@ -28,7 +28,7 @@ BOX_TIMEOUT = tm.BOX_TIMEOUT  # 从最后一次可靠观测计时。只影响输
 def display_box(result, anchor, now, horizon):
     """补帧不回写 KF，不更改 valid。外推到上限后只保留最后位置。"""
     if result['valid']:
-        source = 'kf' if result['state'] == 'predicted' else 'observed'
+        source = {'predicted':'kf', 'coasting':'kf-bridge'}.get(result['state'], 'observed')
         return result['pred_box'], source, result['age_ms']
     if anchor is None:
         return None, 'none', None
@@ -40,7 +40,7 @@ def display_box(result, anchor, now, horizon):
     if not velocity:
         return list(box), 'held', age_ms
     # 每次都从最后一份 KF 状态按时间计算，避免多次积分和虚假更新。
-    cx, cy, w, h = (x + v*min(age, horizon) for x, v in velocity)
+    cx, cy, w, h = project(velocity, min(age, horizon))
     width, height = result['size']
     if not all(map(math.isfinite,(cx,cy,w,h))) or not (1 <= w <= width and 1 <= h <= height):
         return list(box), 'held', age_ms
@@ -70,6 +70,7 @@ class PredictionOutput:
         self.latest=self.raw=None
         self.sent = None
         self.sample = self.anchor = None
+        self.last_input = None
         self.closed=threading.Event()
         self.worker=threading.Thread(target=self.publish, name='kf-publish', daemon=True)
         self.sink=args.sink
@@ -77,10 +78,27 @@ class PredictionOutput:
 
     def accept(self,obs,raw,box,size,motion):
         with self.changed:
-            gap=None if self.sample is None else round(1000*(obs['read_mono_s']-self.sample[0]['read_mono_s']),1)
+            # Keep camera sequencing separate from the last real KF measurement.
+            stamp = obs['read_mono_s']
+            gap = None if self.last_input is None else round(1000*(stamp-self.last_input[0]),1)
+            ordered = self.last_input is not None and stamp > self.last_input[0] and obs['frame'] > self.last_input[1]
+            self.last_input = stamp, obs['frame']
             if (obs.get('target_id') not in (None, 1) or obs['state'] in ('reset', 'stopped')
                     or self.sample and (gap < 0 or tuple(size) != self.sample[3])):
                 self.anchor = None
+            if (obs.get('kf_miss') and not obs.get('blocked') and not obs['valid']
+                    and obs['state'] == 'lost' and obs.get('target_id') == 1 and ordered
+                    and self.sample and tuple(size) == self.sample[3]
+                    and (obs.get('candidate_height') or 0.) < TOO_CLOSE):
+                prior, last_raw, last_box, _, velocity, last_gap = self.sample
+                age = stamp - prior['read_mono_s']
+                if (prior['valid'] and prior['target_id'] == 1 and velocity and last_raw and last_box
+                        and 0 < age < min(self.gap, self.horizon, tm.KF_COAST_TIME, tm.OBS_MAX_AGE)):
+                    # Same frame number, timestamp and measured height. Repeated
+                    # predictions cannot create a new confirmation or extend expiry.
+                    self.sample = (dict(prior, state='coasting'), last_raw, last_box,
+                                   tuple(size), velocity, last_gap)
+                    return
             self.sample = (dict(obs), raw, box, tuple(size), motion, gap)
             observed = box if box is not None else raw
             if obs['valid'] and obs['state'] == 'tracking' and obs['target_id'] == 1 and observed is not None:
@@ -190,11 +208,11 @@ class PredictionOutput:
                       gap_ms=result.get('gap_ms'),size=result.get('size'),
                       processing_ms=result.get('processing_ms'),track_ms=result.get('track_ms'),
                       verify_age_ms=result.get('verify_age_ms'),
-                      state=result['state'],valid=result['valid'],pred_box=box,
+                      state=result['state'],valid=result['valid'],pred_box=box,blocked=result.get('blocked'),
                       box_source=source,box_age_ms=box_age,
                       cx=result.get('pred_cx'),cy=None,vx_px_s=None,vy_px_s=None,
                       ex_left=result.get('pred_ex_left'),height_ratio=result.get('pred_height_ratio'))
-            raw = result.get('raw_box') if result['valid'] else None
+            raw = result.get('raw_box') if result['valid'] and result['state'] != 'coasting' else None
             if result['valid']:
                 y1,y2=data['pred_box'][1::2]
                 data.update(cy=round((y1+y2)/2,2),vx_px_s=result['vx_px_s'],
@@ -253,6 +271,18 @@ def three_view(base, output):
             if live is None:
                 return None
             frame, status = live
+            if status.get('status') == 'lost':
+                with output.changed:
+                    sample = output.sample
+                    latest_input = output.last_input
+                if (sample and sample[0]['state'] == 'coasting' and latest_input
+                        and latest_input[1] == frame.number and estimate(sample, clock(), output.horizon)['valid']):
+                    # Overlay the prediction at image time, never a later frame's box.
+                    at_frame = estimate(sample, frame.time, output.horizon)
+                    payload, meta = self.jpeg('live')
+                    if at_frame['valid'] and meta.get('frame') == frame.number:
+                        return payload, dict(meta, source='kf', event='kf-bridge', status='tracking',
+                                             box=at_frame['pred_box'], raw_box=None, score=None)
             candidate = self.get('yolo')
             if (not any(status.get(k) for k in ('preview_box','box','raw_box'))
                     and status.get('status') != 'tracking' and candidate and candidate[1].get('boxes')
