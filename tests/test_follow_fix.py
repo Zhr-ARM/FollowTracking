@@ -79,19 +79,184 @@ class Prewalk(unittest.TestCase):
         self.send.assert_called_once_with('mode',{'mode':'walk'})
         self.tick(5)
         writes = self.send.call_count
-        with self.assertRaises(motion.StatusExpired):
-            self.tick(6,.25331)
+        self.tick(6,.25331)
         self.assertEqual(self.send.call_count,writes)
+        self.assertTrue(self.s.snapshot()['running'])
+        self.assertEqual(self.s.snapshot()['state'],'WAIT_STATUS')
+        self.tick(7)
+        self.assertEqual(self.send.call_args.args,('command',motion.ZERO))
+        self.tick(8)
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
 
-    def test_persistent_expiry_requires_new_explicit_start(self):
+    def test_persistent_expiry_recovers_without_new_start(self):
         self.s.change('start','default')
-        self.tick(1,.26)
-        self.loop.waiting_since -= 1.1
+        for n in range(1,40):
+            self.tick(n,1.6)
+        self.assertTrue(self.s.snapshot()['running'])
+        self.send.assert_not_called()
+        self.tick(40)
+        self.send.assert_not_called()
+        self.tick(41)
+        self.send.assert_called_once_with('mode',{'mode':'walk'})
+
+    def walk(self):
+        self.s.change('start','default')
+        self.tick(1)
         self.tick(2)
         self.tick(3)
-        self.assertFalse(self.s.snapshot()['running'])
-        self.assertIn('取消',self.s.snapshot()['reason'])
-        self.send.assert_not_called()
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
+
+    def test_late_command_applied_by_board_does_not_kill_session(self):
+        self.walk()
+        def delayed(endpoint,body=None):
+            self.board.request(endpoint,body)
+            raise TimeoutError('timed out')
+        self.send.side_effect=delayed
+        self.tick(4)
+        self.assertTrue(self.s.snapshot()['running'])
+        self.assertEqual(self.s.snapshot()['state'],'WAIT_STATUS')
+        self.assertIn('速度请求超时',self.s.snapshot()['reason'])
+        self.send.side_effect=self.board.request
+        self.tick(5)
+        self.assertEqual(self.send.call_args.args,('command',motion.ZERO))
+        self.tick(6)
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
+        self.assertEqual(sum(c.args[0]=='mode' for c in self.send.call_args_list),1)
+
+    def test_dropped_post_keeps_previous_ack_as_possible_readback(self):
+        self.walk()
+        last=self.board.command.copy()
+        self.send.side_effect=TimeoutError('dropped')
+        self.loop.controller.last=monotonic()-.05
+        self.tick(4)
+        self.assertNotEqual(self.send.call_args.args[1],last)
+        self.assertEqual(self.board.command,last)
+        self.send.side_effect=self.board.request
+        self.tick(5)
+        self.assertEqual(self.send.call_args.args,('command',motion.ZERO))
+        self.tick(6)
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
+
+    def test_tagged_zero_during_timeout_and_recovery(self):
+        self.walk()
+        self.loop.follow_id='own'
+        def tagged(path,body):
+            self.assertEqual(body['follow_id'],'own')
+            return self.board.request(path,{k:v for k,v in body.items() if k!='follow_id'})
+        self.send.side_effect=tagged
+        self.monitor.latest=motion.StatusExpired('板端状态请求超时')
+        self.loop.cycle(monotonic())
+        self.assertEqual(self.send.call_args.args,('command',dict(motion.ZERO, follow_id='own')))
+        self.assertTrue(self.s.snapshot()['running'])
+        self.tick(4)
+        self.assertEqual(self.send.call_args.args[1]['vx'],0.)
+        self.tick(5)
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
+        self.status(velocity_owner='external')
+        with self.assertRaisesRegex(RuntimeError,'控制权'):
+            self.loop.cycle(monotonic())
+
+    def test_unconfirmed_walk_uses_status_without_repeating_mode(self):
+        self.s.change('start','default')
+        self.tick(1)
+        def delayed(endpoint,body):
+            self.board.request(endpoint,body)
+            raise TimeoutError('response lost')
+        self.loop.follow_id='own'
+        self.send.side_effect=delayed
+        self.status(velocity_owner='idle')
+        box=(400,300,600,700)
+        self.o.accept(dict(frame=2,state='tracking',target_id=1,valid=True,
+                           processing_ms=2,read_mono_s=monotonic()),box,box,(1000,1000),None)
+        self.loop.cycle(monotonic())
+        self.assertEqual(self.s.snapshot()['state'],'WAIT_STATUS')
+        self.assertTrue(self.loop.entering)
+        self.send.side_effect=lambda path,cmd:self.board.request(path,{k:cmd[k] for k in motion.ZERO})
+        self.tick(3)
+        self.assertEqual(self.send.call_args.args[1]['vx'],0.)
+        self.tick(4)
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
+        self.assertEqual(sum(c.args[0]=='mode' for c in self.send.call_args_list),1)
+
+    def test_missed_control_tick_discards_old_target(self):
+        self.walk()
+        self.loop.last_tick=monotonic()-.4
+        self.tick(4)
+        self.assertEqual(self.s.snapshot()['state'],'WAIT_STATUS')
+        self.tick(4)
+        self.assertEqual(self.send.call_args.args,('command',motion.ZERO))
+        self.tick(5)
+        self.assertEqual(self.send.call_args.args,('command',motion.ZERO))
+        self.tick(6)
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
+
+    def test_status_timeout_keeps_live_monitor(self):
+        self.s.standby=False
+        self.s.change('start','default')
+        def delayed(path):
+            if not self.s.status_error:
+                raise TimeoutError('timeout')
+            self.monitor.done.set()
+            return self.board.request(path)
+        self.monitor.request=delayed
+        self.monitor.run()
+        self.assertIsInstance(self.monitor.latest,tuple)
+        self.assertFalse(self.s.status_error)
+        self.assertTrue(self.s.snapshot()['running'])
+
+    def test_follow_profiles_ramp_then_brake(self):
+        for name,cruise,maximum in [('default',.054,.24),('walk',.054,.24),
+              ('decoupled_loco',.09,.24),('posture_loco',.24,.30),('posture_loco_deep',.24,.30),
+              ('teleop_loco_gripper',.30,.42),('teleop_pose_gripper',.36,.48)]:
+            with self.subTest(name=name):
+                gait=motion.select(self.board.profiles,name)
+                ctrl=motion.FollowController()
+                profile=gait.follow_speed
+                self.assertEqual(profile.forward(0.),0.)
+                self.assertAlmostEqual(profile.forward(.30),cruise)
+                self.assertLess(profile.forward(.01),cruise)
+                prev=0.
+                self.assertAlmostEqual(gait.describe()['follow_max_vx'],maximum)
+                for n in range(1,32):
+                    target=motion.TargetState(True,frame=n,raw_height=.39,predicted_height=.4)
+                    d=ctrl.step(target,n*.05,gait)
+                    self.assertLessEqual(abs(d.limited.vx-prev),profile.accel*.05+1e-8)
+                    prev=d.limited.vx
+                self.assertAlmostEqual(prev,maximum)
+                self.assertAlmostEqual(gait.normalize(d.limited)['vx']*gait.limits[0][1],maximum,places=5)
+                for target in [motion.TargetState(True,32,error=.5,raw_height=.35),
+                               motion.TargetState(True,33,raw_height=.61),
+                               motion.TargetState(False,34)]:
+                    self.assertEqual(ctrl.step(target,2.,gait).limited.vx,0.)
+
+    def test_delayed_image_never_drives_from_stale_data(self):
+        ctrl=motion.FollowController()
+        gait=motion.select(self.board.profiles,'teleop_pose_gripper')
+        def step(n,good=True,gap=326):
+            t=motion.TargetState(good,n,raw_height=.4,state='predicted' if good else 'expired',gap_ms=gap)
+            return ctrl.step(t,.05*n,gait).limited.vx
+        self.assertEqual(step(1),0.)
+        self.assertGreater(step(2),0.)
+        self.assertEqual(step(2,False),0.)
+        self.assertEqual(step(2),0.)
+        self.assertAlmostEqual(step(3),.025)
+        self.assertEqual(step(3,False),0.)
+        self.assertEqual(step(4,gap=1200),0.)
+        self.assertGreater(step(5),0.)
+        self.assertEqual(step(5,False),0.)
+        self.assertEqual(step(9),0.)
+
+    def test_actual_controller_inputs(self):
+        self.s.change('start','default')
+        self.tick(1)
+        self.tick(2)
+        self.tick(3)
+        detail=self.s.snapshot()
+        self.assertEqual((detail['frame'],detail['target_valid']),(3,True))
+        self.assertAlmostEqual(detail['raw'],.4)
+        self.assertEqual(detail['height'],max(detail['raw'],detail['predicted']))
+        self.assertEqual((detail['error'],detail['rate'],detail['vx_px_s']),(0.,0.,0.))
+        self.assertEqual(detail['normalized'],detail['sent'])
 
     def test_stop_during_delay(self):
         self.s.change('start','default')
@@ -119,6 +284,21 @@ class Prewalk(unittest.TestCase):
         self.assertFalse(self.s.snapshot()['running'])
         self.assertFalse(self.s.snapshot()['can_start'])
         self.send.assert_not_called()
+
+    def test_no_mode_write_when_preselected_limits_change(self):
+        self.s.change('select', 'teleop_pose_gripper')
+        self.s.change('start', 'teleop_pose_gripper')
+        self.tick(10)
+        self.board.policies[-1]['command_limits']['vx'][1] = .32
+        self.board.profiles = registry(self.board.policies)
+        self.tick(11)
+        self.send.assert_not_called()
+        self.assertTrue(self.s.snapshot()['reselect'])
+        self.assertFalse(self.s.snapshot()['can_start'])
+        self.s.change('select', 'teleop_pose_gripper')
+        self.status()
+        self.assertTrue(self.s.snapshot()['can_start'])
+        self.assertIsNone(self.s.snapshot()['sent'])
 
     def test_all_adapted_models_dispatch_and_readback(self):
         names = [name for name,p in self.board.profiles.items() if not p.unavailable]

@@ -372,6 +372,8 @@ class OutputKalman:
 
 
 POSE_CONFIDENCE = .35
+WAVE_SWINGS = 1
+WAVE_POINTS = 2
 
 
 def tracking_result(tracker, image, threshold):
@@ -459,6 +461,8 @@ class WaveGate:
             "wave_gap_reset": gap_reset,
             "wave_points": 0,
             "wave_swings": 0,
+            "wave_required": WAVE_SWINGS,
+            "wave_span": self.span,
         }
         self.stamp = stamp
         pairs = [[i for i, (prev, _) in enumerate(self.previous)
@@ -489,11 +493,11 @@ class WaveGate:
                     points.popleft()
                 swings = self.swings(points, self.span)
                 self.debug["wave_points"] = max(self.debug["wave_points"], len(points))
-                self.debug["wave_swings"] = max(self.debug["wave_swings"], swings)
-                if len(points) < 5 or stamp - points[0][0] < tm.WAVE_MIN_DURATION:
+                if len(points) < WAVE_POINTS or stamp - points[0][0] < tm.WAVE_MIN_DURATION:
                     continue
-                # 保留原动作幅度、关键点阈值及三段相反方向行程的要求。
-                if swings >= 3:
+                # 同一人举手后向任意一侧横移一次即可。
+                self.debug["wave_swings"] = min(WAVE_SWINGS, max(self.debug["wave_swings"], swings))
+                if swings >= WAVE_SWINGS:
                     winners.append(j)
                     break
         self.previous = current
@@ -890,7 +894,7 @@ def argument_parser(description=__doc__):
     parser.add_argument("--pose-model", type=Path, default=MODELS / "yolov8n-pose.onnx")
     parser.add_argument("--no-wave", action="store_true", help="Original leftmost target selection")
     parser.add_argument("--pose-fps", "--wave-hz", type=float, default=tm.POSE_HZ, help="Maximum sampling rate while selecting")
-    parser.add_argument("--wave-span", type=float, default=.32, help="Min movement in shoulder widths")
+    parser.add_argument("--wave-span", type=float, default=.25, help="Min movement in shoulder widths")
     parser.add_argument("--wave-gap", type=float,
                         help="Max valid adjacent pose sample gap (Mozi 1.5s, local 0.7s)")
     parser.add_argument("--wave-window", type=float,

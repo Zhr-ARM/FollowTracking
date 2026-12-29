@@ -5,7 +5,7 @@ from threading import Lock
 from time import monotonic
 
 from control import FollowController, YAW_SIGN
-from src.gaits import DEFAULT, Gait, registry, select
+from src.gaits import DEFAULT, Gait, registry, select, velocity_free
 from src.perception import TargetState
 from src import timing as tm
 
@@ -34,6 +34,9 @@ class FollowSession:
         self.yaw_sign = getattr(args, 'yaw_sign', YAW_SIGN)
         self.cpu = getattr(args, 'cpu_plan', {})
         self.gaits = registry([])
+        self.selected_spec = None
+        self.reselect = False
+        self.started_spec = None
         self.preview = FollowController(self.yaw_sign)
         self.board = {}
         self.board_time = None
@@ -61,28 +64,33 @@ class FollowSession:
         board = dict(mode=mode, active=active, ready=status['walk_ready'], demo_onnx=demo_trace,
                      blockers=status['walk_blockers'], enabled=status['enabled'],
                      requested=status.get('requested_velocity'), effective=status.get('effective_velocity'),
-                     input_fresh=status['input_fresh'], ramped=ramp, rtt_ms=ms(ended-started),
+                     input_fresh=status['input_fresh'], available=velocity_free(status), ramped=ramp, rtt_ms=ms(ended-started),
                      battery=status.get('battery_min_v'), temperature=status.get('servo_max_temp_c'),
                      inference_ms=(demo_trace or {}).get('inference_ms', status.get('policy_inference_ms')))
         with self.lock:
             self.board, self.board_time, self.gaits = board, started, gaits
-            self.start_blocker = start_blocker
+            spec = gaits.get(self.selected)
+            if self.selected_spec is None and spec and not spec.unavailable:
+                self.selected_spec = spec
+            self.reselect = self.selected_spec is not None and spec != self.selected_spec
+            self.start_blocker = ('步态配置已改变，请重新预选模型' if self.reselect else start_blocker)
             self.status_error = False
 
-    def _can_start(self, now):
+    def _idle(self, now):
         return (self.controllable and not self.failed and not self.stopping and not self.requested
-                and self.phase == 'IDLE' and self.board.get('mode') == 'neutral'
-                and self.board['enabled'] and self.board['ready'] and not self.board['blockers']
-                and not self.board['input_fresh'] and not self.start_blocker
-                and not self.status_error and now-self.board_time < tm.STATUS_MAX_AGE)
+                and self.phase == 'IDLE' and self.board_time is not None and not self.status_error
+                and self.board.get('available') is True and now-self.board_time < tm.STATUS_MAX_AGE)
+
+    def _can_start(self, now):
+        spec = self.gaits.get(self.selected)
+        return (self._idle(now) and self.board['mode'] == 'neutral' and self.board['enabled'] is True
+                and self.board['ready'] is True and not self.board['blockers'] and not self.start_blocker
+                and spec is not None and not spec.unavailable)
 
     def _can_select(self, now):
-        if not self.standby:
-            return self._can_start(now)
-        # Preselection changes only the session. It can be done before enabling motors.
-        return (not self.failed and not self.stopping and not self.requested and self.phase == 'IDLE'
-                and self.board.get('mode') in ('disarmed', 'neutral') and not self.board['input_fresh']
-                and not self.status_error and now-self.board_time < tm.STATUS_MAX_AGE)
+        # No hardware action. Walking still requires the independent start gate.
+        return self._idle(now) and (self.board['mode'] == 'neutral'
+                                    or self.standby and self.board['mode'] == 'disarmed')
 
     def change(self, action, value=None):
         with self.lock:
@@ -98,13 +106,21 @@ class FollowSession:
             if action == 'select':
                 if not self._can_select(monotonic()):
                     raise ValueError('请等待待机且控制权空闲')
-                self.selected = select(self.gaits, value).name
+                self.selected_spec = select(self.gaits, value)
+                self.selected = self.selected_spec.name
+                if self.reselect:
+                    self.reselect = False
+                    self.start_blocker = '等待新模型状态回读'
+                self.detail = {}
+                self.sent = self.sent_at = self.last_tick = None
+                self.pacing.clear()
+                self.gaps.clear()
             elif action == 'start':
                 if not self._can_start(monotonic()):
                     raise ValueError(self.start_blocker or '请等待站立待机、步态就绪且控制权空闲')
                 if self.selected != value:
                     raise ValueError('预选模型已变化，请重新确认')
-                select(self.gaits, self.selected)
+                self.started_spec = select(self.gaits, self.selected)
                 self.requested = True
             else:
                 raise ValueError('未知操作')
@@ -122,13 +138,17 @@ class FollowSession:
     def stopped(self, error=None, *, reason='已停止跟随，等待启动'):
         with self.lock:
             self.requested = self.stopping = False
+            self.started_spec = None
             self.failed = bool(error)
             self.detail = {}
             self.last_tick = None
             self._state('FAULT' if error else 'IDLE', error or reason, monotonic())
 
     def record(self, decision, target, body, now, sent_at=None):
-        detail = dict(frame=target.frame or None, age_ms=target.age_ms if target.valid else None,
+        detail = dict(frame=target.frame if target.frame >= 0 and (target.valid or target.state) else None,
+                      age_ms=target.age_ms if target.valid or target.state == 'expired' else None,
+                      target_valid=target.valid, target_state=target.state,
+                      rate=target.rate if target.valid else None, vx_px_s=target.vx_px_s if target.valid else None,
                       raw=target.raw_height if target.valid else None,
                       predicted=target.predicted_height if target.valid else None,
                       height=target.height if target.valid else None, error=target.error if target.valid else None,
@@ -164,6 +184,7 @@ class FollowSession:
                         tick=self.last_tick, **self.detail, selected=self.selected, running=self.requested,
                         stopping=self.stopping, controllable=self.controllable, can_start=self._can_start(now),
                         standby=self.standby, can_select=self._can_select(now), start_blocker=self.start_blocker,
+                        reselect=self.reselect,
                         demo=self.demo, scene=self.scene, yaw_sign=self.yaw_sign, cpu=self.cpu,
                         gaits=[g.describe() for g in self.gaits.values()], board=self.board,
                         status_stale=self.status_error or (self.board_time is not None and now-self.board_time >= tm.STATUS_MAX_AGE),

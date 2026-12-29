@@ -13,7 +13,7 @@ def estimate(sample, now, horizon):
     age = now - obs['read_mono_s']
     result = dict(kind='estimate', state=obs['state'], valid=False,
                   frame=obs['frame'], read_mono_s=obs['read_mono_s'], size=size,
-                  age_ms=round(1000*age, 1), gap_ms=gap, processing_ms=obs['processing_ms'],
+                  age_ms=1000*age, gap_ms=gap, processing_ms=obs['processing_ms'],
                   read_ms=obs.get('read_ms'), track_ms=obs.get('track_ms'),
                   raw_box=raw, box=box, pred_box=None, pred_cx=None)
     if not obs['valid'] or obs['target_id'] != 1 or not box or not raw:
@@ -49,6 +49,9 @@ class TargetState:
     raw_height: float = 0.
     predicted_height: float = 0.
     age_ms: float = 0.
+    state: str = ''
+    vx_px_s: float = 0.
+    gap_ms: float | None = None
 
     @property
     def height(self):
@@ -57,7 +60,12 @@ class TargetState:
     @classmethod
     def read(cls, d):
         if not d.get('valid'):
-            return cls(False, reason={'expired': '真实观测超时', 'lost': '目标丢失'}.get(
+            frame = d.get('frame')
+            age = d.get('age_ms')
+            return cls(False, frame=frame if type(frame) is int and frame >= 0 else -1,
+                       state=d.get('state', ''),
+                       age_ms=age if type(age) in (int, float) and isfinite(age) and age >= 0 else 0.,
+                       reason={'expired': '真实观测超时', 'lost': '目标丢失'}.get(
                 d.get('state'), '等待有效目标'))
         try:
             w, h = d['size']
@@ -69,6 +77,8 @@ class TargetState:
                     and type(d['frame']) is int and d['frame'] >= 0
                     and 0 < ph <= 1 and 0 <= age < tm.OBS_MAX_AGE*1000):
                 raise ValueError
-            return cls(True, d['frame'], '', e, -2*speed/w, (y2-y1)/h, ph, age)
+            gap = d.get('gap_ms')
+            return cls(True, d['frame'], '', e, -2*speed/w, (y2-y1)/h, ph, age,
+                       d.get('state', ''), speed, gap if type(gap) in (int, float) and isfinite(gap) else None)
         except (KeyError, ValueError, TypeError, OverflowError, ZeroDivisionError):
             return cls(False, reason='无效目标数据')

@@ -8,7 +8,7 @@ from unittest.mock import patch
 from control import ACCEL, MAX_LINEAR, MAX_YAW, YAW_ACCEL, FollowController
 from src import cpu
 from src.gaits import Gait, Velocity, registry, select
-from src.demo_board import POLICIES
+from src.demo_board import POLICIES, policy
 from src.perception import TargetState, estimate
 from src.timing import CONTROL_PERIOD
 
@@ -49,6 +49,23 @@ class Controller(unittest.TestCase):
         self.assertEqual(self.tick(frame=9).state, 'LOST')
         self.assertEqual(self.tick(frame=10).state, 'FOLLOWING')
 
+    def test_reacquisition_rejects_reordered_and_pre_loss_frames(self):
+        self.tick(frame=41)
+        self.assertGreater(self.tick(frame=42).limited.vx, 0)
+        self.assertEqual(self.tick(frame=43, valid=False).limited, Velocity())
+        for n in (41, 42, 43, 44, 44):
+            self.assertEqual(self.tick(frame=n).limited, Velocity())
+        self.assertAlmostEqual(self.tick(frame=45).limited.vx, ACCEL*CONTROL_PERIOD)
+        self.assertEqual(self.tick(frame=42).state, 'LOST')
+
+    def test_turn_reversal_has_zero_crossing(self):
+        self.tick(frame=1)
+        speeds = [self.tick(frame=n, error=.21 if n < 10 else -.21).limited.vtheta for n in range(2, 24)]
+        self.assertTrue(max(speeds)>0 and min(speeds)<0)
+        self.assertIn(0., speeds)
+        self.assertTrue(all(a*b>=0 and abs(a-b)<=YAW_ACCEL*CONTROL_PERIOD+1e-8
+                            for a,b in zip(speeds,speeds[1:])))
+
     def test_blending_and_slew(self):
         self.tick()
         v = Velocity()
@@ -59,7 +76,7 @@ class Controller(unittest.TestCase):
             self.assertLessEqual(abs(d.limited.vtheta), MAX_YAW)
             self.assertLessEqual(abs(d.limited.vx-v.vx), ACCEL*CONTROL_PERIOD+1e-9)
             self.assertLessEqual(abs(d.limited.vtheta-v.vtheta), YAW_ACCEL*CONTROL_PERIOD+1e-9)
-            self.assertGreater(d.desired.vtheta if frame >= 15 else -d.desired.vtheta, 0.)
+            self.assertGreater(d.desired.vtheta if frame < 15 else -d.desired.vtheta, 0.)
             v = d.limited
         self.assertEqual(self.tick(frame=36, raw_height=.80, error=.7).limited, Velocity())
 
@@ -71,7 +88,6 @@ class Controller(unittest.TestCase):
         self.assertEqual(self.tick(frame=5, predicted_height=.81).state, 'HOLDING')
 
     def test_alignment_and_sign_configuration(self):
-        self.ctrl = FollowController(yaw_sign=1)
         self.tick()
         d = self.tick(frame=2, error=.4)
         self.assertEqual((d.state, d.limited.vx), ('ALIGNING', 0.))
@@ -79,6 +95,36 @@ class Controller(unittest.TestCase):
         self.assertEqual(self.tick(frame=3, error=.31).state, 'ALIGNING')
         self.assertEqual(self.tick(frame=4, error=.24).state, 'FOLLOWING')
         self.assertEqual(self.tick(frame=5, error=.2, rate=-10).desired.vtheta, 0.)
+
+    def test_left_and_right_from_pixels_through_each_adapter(self):
+        gaits = registry(POLICIES + [policy('teleop_loco_gripper', (-.35, .45), .25, 1.1),
+                                    policy('teleop_pose_gripper', (-.35, .55), .25, 1.1)])
+        for name, gait in gaits.items():
+            if gait.unavailable:
+                continue
+            for cx, sign in ((220, 1), (780, -1), (500, 0)):
+                with self.subTest(gait=name, cx=cx):
+                    ctrl = FollowController()
+                    box = (cx-80, 300, cx+80, 700)
+                    for frame in (1, 2, 3):
+                        now = frame * CONTROL_PERIOD
+                        obs = dict(state='tracking', valid=True, frame=frame, read_mono_s=now,
+                                   processing_ms=1, target_id=1)
+                        packet = estimate((obs, box, box, (1000, 1000), None, 0), now, .5)
+                        decision = ctrl.step(TargetState.read(packet), now, gait)
+                    command = gait.normalize(decision.limited)
+                    for yaw in (decision.desired.vtheta, decision.limited.vtheta, command['vtheta']):
+                        if sign:
+                            self.assertGreater(yaw * sign, 0)
+                        else:
+                            self.assertEqual(yaw, 0)
+                    self.assertEqual(command['vy'], 0)
+                    self.assertEqual(command['vx'] > 0, sign == 0)
+
+    def test_mirrored_camera_can_override_default(self):
+        self.ctrl = FollowController(yaw_sign=-1)
+        self.tick()
+        self.assertLess(self.tick(frame=2, error=.4).desired.vtheta, 0.)
 
 
 class Adapter(unittest.TestCase):

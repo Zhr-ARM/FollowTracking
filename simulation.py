@@ -56,7 +56,8 @@ def run(p, gains):
         vx, w = commands[i-act] if i >= act else STOP
         v += alpha*(vx-v)
         yaw += alpha*(w-yaw)
-        e += PERIOD*(p['speed']*math.cos(t) - p['response']*yaw*YAW_SIGN)
+        # Mozi's physical convention is fixed. A controller sign bug must remain visible.
+        e += PERIOD*(p['speed']*math.cos(t) - p['response']*yaw)
         distance = max(1., distance-2.2*v*PERIOD)
     return dict(rows=rows, metrics=metrics(rows, p['speed']))
 

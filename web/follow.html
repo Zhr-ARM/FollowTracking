@@ -118,7 +118,7 @@ function camera(key,img,m){
    g.fillStyle='#16100a';g.fillText(name,tx+8,ty+24)
   }
   put('yInfo',m.phase==='pose'&&m.wave_points!=null
-   ? '挥手 · 有效点 '+m.wave_points+' · 摆动 '+m.wave_swings
+   ? '举手向一侧挥动 · 有效点 '+m.wave_points+' · 挥手行程 '+m.wave_swings+'/'+(m.wave_required||1)
    : (m.phase==='pose'?'挥手选人':'人体检测')+' · '+(m.boxes||[]).length+' 人');
   put('yTime',ms(m.ms))
  }else{

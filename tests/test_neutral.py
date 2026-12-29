@@ -54,10 +54,16 @@ class Startup(unittest.TestCase):
         motion.ensure_neutral(live=True)
         self.assertEqual(self.posts(), [])
 
+    def test_stand_only_does_not_require_upright(self):
+        tilted = dict(projected_gravity=[-.85, .15, -.5])
+        self.api.side_effect = [dict(OFF, **tilted), {}, status(**tilted)]
+        motion.ensure_neutral(live=False)
+        self.assertEqual(self.posts(), [ENABLE])
+
     def test_bad_start(self):
         for bad in [dict(mode='walk'), dict(mode='hold'), dict(input_fresh=True),
                     dict(imu_sample_fresh=False), dict(servo_errors=['overload']),
-                    dict(projected_gravity=[-1, 0, .04]), dict(fault='fault'),
+                    dict(fault='fault'),
                     dict(battery_min_v=7.1), dict(servo_max_temp_c=70),
                     dict(active_velocity_policy='another'), dict(runaway_needs_neutral=True)]:
             with self.subTest(bad=bad):

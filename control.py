@@ -2,12 +2,13 @@
 from dataclasses import dataclass
 from math import copysign, isfinite
 
-from src.gaits import Velocity
-from src.timing import CONTROL_PERIOD
+from src.gaits import DEFAULT_SPEED, Velocity
+from src.timing import CONTROL_PERIOD, OBS_MAX_AGE
 
 KP, KD, KH = .75, .10, 1.2
 CENTER, TARGET_HEIGHT, TOO_CLOSE = .10, .60, .78
-MAX_V, MAX_W, YAW_SIGN = .12, .30, -1
+# The upright image uses positive error on the left. Mozi turns left for +vtheta.
+MAX_V, MAX_W, YAW_SIGN = .12, .30, 1
 STOP = (0., 0.)
 
 
@@ -32,7 +33,7 @@ def command(d):
 def proposal(d):
     body = command(d)
     if body['vtheta']:
-        action = '左转' if body['vtheta'] * YAW_SIGN > 0 else '右转'
+        action = '左转' if body['vtheta'] > 0 else '右转'
         reason = '按水平偏差和速度转向'
     elif body['vx']:
         action, reason = '前进', '按框高接近目标'
@@ -43,9 +44,9 @@ def proposal(d):
 
 # The stateless PD above remains available for the original /sim comparison
 # and preview_box. Live, video and dashboard use the controller below.
-# SI caps preserve the old default gait's upper bounds. vy stays zero.
-MAX_LINEAR, MAX_YAW = .060, .225
-ACCEL, YAW_ACCEL = .20, .90
+# Defaults used by the reference controller. Live forward speed is gait-specific.
+MAX_LINEAR, ACCEL = DEFAULT_SPEED.maximum, DEFAULT_SPEED.accel
+MAX_YAW, YAW_ACCEL = .225, .90
 ALIGN_ENTER, ALIGN_EXIT = .36, .26
 RESUME_HEIGHT = .56
 YAW_START, YAW_STOP = .10, .06
@@ -72,6 +73,8 @@ class FollowController:
     def reset(self):
         self.seen = False
         self.first_frame = None
+        self.high_frame = -1
+        self.expired_frame = None
         self.confirmed = self.align = self.turn = self.hold = False
         self.brake()
 
@@ -79,17 +82,40 @@ class FollowController:
         self.previous = Velocity()
         self.last = None
 
+    def lost(self, frame=-1):
+        # Forget velocities and lock state, retain only the frame watermark.
+        seen, high = self.seen, max(self.high_frame, frame)
+        self.reset()
+        self.seen, self.high_frame = seen, high
+
     def step(self, target, now, gait):
         if not target.valid:
-            seen = self.seen
-            self.reset()
-            self.seen = seen
-            return Decision('LOST' if seen else 'WAIT_TARGET', target.reason)
+            # A late camera frame is not a tracker loss. Brake now. Only the
+            # immediately succeeding fresh frame may keep an existing lock.
+            if target.state == 'expired' and self.confirmed and target.frame == self.high_frame:
+                self.expired_frame = target.frame
+                self.brake()
+                return Decision('LOST', target.reason)
+            self.lost(target.frame)
+            return Decision('LOST' if self.seen else 'WAIT_TARGET', target.reason)
+        if self.expired_frame is not None:
+            if target.frame == self.expired_frame:
+                return Decision('LOST', '等待新的观测帧')
+            if (target.frame != self.expired_frame+1 or target.gap_ms is None
+                    or not 0 < target.gap_ms <= OBS_MAX_AGE*1000):
+                self.lost()
+            self.expired_frame = None
+        if target.frame < self.high_frame:
+            self.lost()
+            return Decision('LOST' if self.seen else 'WAIT_TARGET', '等待顺序正确的新观测')
         if not self.confirmed:
-            if self.first_frame is None or target.frame <= self.first_frame:
-                self.first_frame = target.frame
+            if target.frame == self.high_frame:
+                return Decision('LOST' if self.seen else 'WAIT_TARGET', '等待新的观测帧')
+            if self.first_frame is None:
+                self.first_frame = self.high_frame = target.frame
                 return Decision('LOST' if self.seen else 'WAIT_TARGET', '等待第二帧有效观测')
             self.confirmed = self.seen = True
+        self.high_frame = target.frame
 
         height, e = target.height, abs(target.error)
         self.hold = height >= (RESUME_HEIGHT if self.hold else TARGET_HEIGHT)
@@ -102,13 +128,15 @@ class FollowController:
 
         # Blend forward and turn. Large errors suppress forward travel.
         alignment = max(0., min(1., (ALIGN_ENTER-e)/(ALIGN_ENTER-YAW_STOP)))
-        forward = 0. if self.hold or self.align else min(MAX_LINEAR, .60*(TARGET_HEIGHT-height))*alignment
+        speed = gait.follow_speed
+        demand = min(1., (TARGET_HEIGHT-height) / .10) * alignment
+        forward = 0. if self.hold or self.align else min(speed.forward(demand), gait.limits[0][1])
         yaw = 0.
         if self.turn:
             # D may slow down a turn, never reverse it while the error has the same sign.
             closing = copysign(1., target.error)*target.rate
             size = min(MAX_YAW, max(0., .90*(e-YAW_STOP) + .075*closing))
-            # Default walk ignores small pure turns after its asymmetric yaw gain.
+            # Small pure turns can fall below the selected gait's turning threshold.
             # Ramp through the dead zone only when a correction is still required.
             if not forward and size > 0 and gait.pure_turn_deadzone:
                 size = max(gait.pure_turn_deadzone+.005, size)
@@ -117,8 +145,10 @@ class FollowController:
         dt = CONTROL_PERIOD if self.last is None else min(2*CONTROL_PERIOD, max(0., now-self.last))
         self.last = now
         # A hold, loss, unsafe board or stop preempts ramping immediately.
-        vx = 0. if not forward else approach(self.previous.vx, forward, ACCEL*dt)
-        angular = approach(self.previous.vtheta, yaw, YAW_ACCEL*dt)
+        vx = 0. if not forward else approach(self.previous.vx, forward, speed.accel*dt)
+        # A sign reversal passes through an explicit zero before ramping in the other direction.
+        yaw_target = 0. if self.previous.vtheta * yaw < 0. else yaw
+        angular = approach(self.previous.vtheta, yaw_target, YAW_ACCEL*dt)
         self.previous = Velocity(vx, 0., angular)
         state, reason = ('FOLLOWING', '前进并修正方向' if yaw else '接近目标') if forward else ('ALIGNING', '原地对准目标')
         return Decision(state, reason, desired, self.previous)

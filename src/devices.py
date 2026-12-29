@@ -1,13 +1,14 @@
 """One explicit device connection per dashboard. Polling never writes to Mozi."""
 import json
 import secrets
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock, Thread
 from time import monotonic
 
-from motion import _check_start, upright
-from src.gaits import DEFAULT, registry
+from motion import robot_issues, upright
+from src.gaits import DEFAULT, registry, velocity_free
 from src.robot_link import NotListening, RobotLink
-from src.timing import STATUS_MAX_AGE
+from src.timing import OBS_MAX_AGE, STATUS_MAX_AGE
 
 
 class Rehearsal:
@@ -49,6 +50,14 @@ class Rehearsal:
         self.preview = False
 
 
+def calibration_stop_record(s):
+    """The runtime retains this reason after leaving calibration until the next mode change."""
+    return (s.get('fault') == 'Calibration heartbeat expired'
+            and s.get('mode') == 'disarmed' and s.get('enabled') is False
+            and s.get('calibration_acknowledged') is False
+            and s.get('healthy') is True and s.get('health_blockers') == [])
+
+
 def neutral_blocker(s):
     if s.get('mode') == 'neutral' and s.get('enabled') is True:
         return '已使能，当前为默认姿态'
@@ -56,17 +65,14 @@ def neutral_blocker(s):
         return '进入默认姿态前，请先确认机器人处于卸力状态'
     if s.get('hardware_ready') is not True or s.get('imu_ready') is not True:
         return '硬件或 IMU 尚未就绪'
+    # Classify only the completed calibration stop on the power screen.
+    # The original fault stays on the robot until it accepts a manual mode change.
+    if calibration_stop_record(s):
+        s = dict(s, fault='')
     try:
-        _check_start(s)
-    except RuntimeError as exc:
-        return str(exc)
-    except (KeyError, TypeError, IndexError, ValueError, AttributeError):
+        return ' · '.join(robot_issues(s, starting=True, require_upright=False))
+    except (KeyError, TypeError, IndexError, ValueError, AttributeError, OverflowError):
         return '无法确认使能条件'
-    if (s.get('healthy') is not True or s.get('health_blockers') != [] or s.get('fault') != ''
-            or s.get('imu_sample_fresh') is not True or s.get('input_fresh') is not False
-            or s.get('feedback_degraded') is not False or s.get('runaway_needs_neutral') is not False):
-        return '无法确认运控健康状态或控制权'
-    return ''
 
 
 def controller_blocker(view, may_run):
@@ -92,17 +98,14 @@ def power_review(view, may_run):
     reason = view.get('neutral_blocker', '无法确认使能条件')
     record = board.get('stop_record', '') if not controller else ''
     if board.get('fault'):
-        reason = '停机记录 ' + str(board['fault'])
+        title = '停机记录' if board.get('healthy') and not board.get('health_blockers') else '当前故障'
         if board.get('watchdog_stop'):
-            reason += '（主机看门狗超时）'
+            title += '（主机看门狗超时）'
+        if str(board['fault']) not in reason:
+            reason = str(board['fault']) + ' · ' + reason
+        reason = title + ' · ' + reason
         if board.get('health_blockers'):
             reason += ' · 当前异常 ' + '、'.join(map(str, board['health_blockers']))
-        elif board.get('healthy') is not True:
-            reason += ' · 运控尚未恢复'
-        if board.get('upright') is False:
-            reason += ' · 机身未直立'
-        elif board.get('upright') is None:
-            reason += ' · 暂无有效姿态'
     return ' · '.join(filter(None, (reason, controller))), record
 
 
@@ -121,7 +124,75 @@ def stop_record(s, standing):
     return f'{seq}-{stamp}' if type(seq) is int and type(stamp) is int else ''
 
 
-def sample(link):
+def timing_issue(view):
+    """A current stop or stale input has a source. A latched counter alone is history."""
+    b = view.get('board') or {}
+    if b.get('fault') and b.get('watchdog_stop'):
+        return 'MCU 主机看门狗 · 运控指令超时，已记录停机'
+    causes = ' '.join(map(str, (b.get('fault'), b.get('health_blockers'), b.get('fault_causes'))))
+    if 'policy_inference_timeout' in causes:
+        return '策略推理超时 · 板端未按时完成策略提交'
+    if 'feedback_stale' in causes:
+        return 'MCU 反馈超时 · 运控未及时收到新状态'
+    return timeout_detail(view)
+
+
+def timeout_detail(view):
+    """Only describe what this poll observed. Never change control based on UI diagnostics."""
+    for key, source in (('board_error', '运控接口'), ('vision_error', '视觉接口')):
+        error = str(view.get(key) or '')
+        if '超时' in error:
+            return source + ' · ' + error
+    reason = str(view.get('reason') or '')
+    if '超时' in reason or '过期' in reason or 'timed out' in reason.lower():
+        if '观测' in reason:
+            return '视觉数据 · ' + reason
+        if '状态' in reason:
+            return '运控状态 · ' + reason
+        return '跟随控制 · ' + reason
+    timing = view.get('timing') or {}
+    if timing.get('state') == 'expired':
+        return '视觉观测已过期'
+    status_age = (view.get('signals') or {}).get('status_age_ms')
+    if (view.get('status_stale') and not view.get('motion_exited')
+            and isinstance(status_age, (int, float)) and status_age >= STATUS_MAX_AGE * 1000):
+        return '跟随程序读取的板端状态已过期'
+    return ''
+
+
+def performance(status, simulated):
+    """No new requests. Keep MCU latches, control timing and demo values separate."""
+    diagnostic = status.get('mcu_diagnostic')
+    diag = diagnostic if isinstance(diagnostic, dict) else {}
+    timing = status.get('control_timing')
+    demo = status.get('demo_onnx')
+    return dict(runtime=timing if isinstance(timing, dict) and not simulated else None,
+                policy_ms=status.get('policy_inference_ms') if status.get('mode') == 'walk' else None,
+                demo_ms=demo.get('inference_ms') if simulated and isinstance(demo, dict) else None,
+                demo_steps=demo.get('steps') if simulated and isinstance(demo, dict) else None,
+                overruns=status.get('overruns'), send_ms=status.get('command_send_ms'),
+                feedback_age_ms=status.get('feedback_age_ms'), fault_count=diag.get('fault_count'),
+                fault_names=diag.get('fault_names'), fault_seq=diag.get('fault_command_sequence'),
+                host_age_us=diag.get('fault_host_age_us'))
+
+
+def model_gains(status):
+    """Keep the model target separate from the latest MCU RAM telemetry."""
+    joints, gains = status.get('joints'), status.get('servo_gains')
+    if status.get('mode') != 'walk' or not isinstance(joints, list) or not isinstance(gains, list):
+        return []
+    result = []
+    for joint, row in zip(joints, gains):
+        if not isinstance(row, dict) or row.get('model_p') is None or row.get('model_d') is None:
+            continue
+        age = row.get('age_s')
+        fresh = (row.get('model_sample') is True and isinstance(age, (int, float)) and 0 <= age <= 2)
+        result.append([joint, row['model_p'], row['model_d'],
+                       row.get('live_p') if fresh else None, row.get('live_d') if fresh else None])
+    return result
+
+
+def sample(link, *, event_future=None):
     """Read runtime and follow service independently. A camera can run without motion."""
     start = monotonic()
     view = dict(online=link.connected(), vision='unknown', board=None, gaits=[], controller=False,
@@ -132,8 +203,11 @@ def sample(link):
     try:
         status = link.status()
         view['neutral_blocker'] = neutral_blocker(status)
-        if 'policies' in status:
-            view['gaits'] = [g.describe() for g in registry(status['policies']).values()]
+        if event_future is None and 'policies' in status:
+            try:
+                view['gaits'] = [g.describe() for g in registry(status['policies']).values()]
+            except (ValueError, KeyError, TypeError, AttributeError):
+                view['gait_error'] = '模型列表格式异常，暂不可切换或启动跟随'
         standing = None
         if status.get('imu_ready') is True and status.get('imu_sample_fresh') is True:
             try:
@@ -145,52 +219,81 @@ def sample(link):
         details = status.get('fault_details') or {}
         diagnostic = details.get('mcu_diagnostic') if isinstance(details, dict) else None
         watchdog = (isinstance(diagnostic, dict) and isinstance(diagnostic.get('fault_names'), list)
-                    and 'host_watchdog' in diagnostic['fault_names'])
+                    and 'host_watchdog' in diagnostic['fault_names']
+                    and status.get('fault') == 'Safety fault: mcu_fault')
+        if event_future is None:
+            view['performance'] = performance(status, link.simulated)
+        previous = calibration_stop_record(status)
         view['board'] = dict(mode=mode, active=active if mode == 'walk' else None,
+                             fault_causes=details.get('blockers') if status.get('fault') and isinstance(details, dict) else None,
                              enabled=status['enabled'], healthy=status['healthy'],
-                             input_fresh=status.get('input_fresh'),
+                             input_fresh=status.get('input_fresh'), velocity_owner=status.get('velocity_owner'),
+                             reserve_s=status.get('follow_reserve_s', 0.),
                              requested=status.get('requested_velocity'), effective=status.get('effective_velocity'),
-                             fault=status.get('fault') or '', health_blockers=status.get('health_blockers', []),
+                             model_gains=model_gains(status),
+                             fault='' if previous else status.get('fault') or '',
+                             previous_stop=status['fault'] if previous else '',
+                             health_blockers=status.get('health_blockers', []),
                              upright=standing, stop_record=stop_record(status, standing),
                              watchdog_stop=watchdog, neutral_remaining_s=status.get('neutral_remaining_s'),
-                             ready=status['walk_ready'], blockers=status.get('walk_blockers', []),
+                             ready=status.get('walk_ready') is True and status.get('walk_blockers') == [],
+                             blockers=status.get('walk_blockers', []),
                              battery=status.get('battery_min_v'), temperature=status.get('servo_max_temp_c'),
                              rtt_ms=round(1000*(monotonic()-start), 1))
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         view['board_error'] = str(exc) if isinstance(exc, ValueError) else '运控状态格式不兼容'
+    event_started = monotonic() if event_future is None else start
     try:
-        event = link.event()
+        event = link.event() if event_future is None else event_future.result()
         m = event.get('motion') or {}
         if not isinstance(event.get('live'), bool) or not isinstance(m, dict):
             raise ValueError('无法识别视觉服务')
         if not link.simulated and m.get('demo'):
             raise ValueError('目标运行的是演示服务')
         control = (link.simulated or event['live']) and m.get('controllable') is True
-        if control and not all(key in m for key in ('state','running','stopping','gaits','selected')):
+        if control and not all(key in m for key in ('state','running','stopping')):
             raise ValueError('控制接口版本不兼容')
         view.update(vision='live' if control else 'legacy' if event['live'] else 'preview',
                     frame=event.get('frame'), valid=event.get('valid'), backend=event.get('backend'),
                     controller=control, legacy=not m)
+        # The latest vision frame and the frame used by this speed decision can differ.
+        view['vision_input'] = {k:event.get(k) for k in (
+            'frame','valid','state','age_ms','raw_height','height_ratio','ex_left','vx_px_s','size')}
+        view['timing'] = {k:event.get(k) for k in ('state', 'age_ms', 'gap_ms', 'processing_ms')}
+        view['timing'].update(obs_limit_ms=round(OBS_MAX_AGE*1000), status_limit_ms=round(STATUS_MAX_AGE*1000))
         if control:
-            supported = {g['name'] for g in m['gaits'] if not g.get('unavailable')}
+            supported = {g['name']:g.get('follow_max_vx') for g in m.get('gaits', ()) if not g.get('unavailable')}
             for gait in view['gaits']:
+                gait['follow_max_vx'] = supported.get(gait['name'])
                 if gait['name'] not in supported and not gait['unavailable']:
                     gait['unavailable'] = '跟随服务不支持此模型'
             b = view['board']
             idle = bool(b and not m.get('status_stale') and m['state'] == 'IDLE'
                         and m['running'] is False and m['stopping'] is False)
-            ready = (idle and b['mode'] == 'neutral' and b['enabled'] is True and b['healthy'] is True
-                     and b['ready'] is True and not b['blockers'] and m.get('can_start') is True)
+            ready = (idle and m.get('reselect') is not True and b['mode'] == 'neutral'
+                     and b['enabled'] is True and b['healthy'] is True
+                     and b['ready'] and not b['fault'] and not b['health_blockers']
+                     and velocity_free(status) and m.get('can_start') is True)
             standby = m.get('standby') is True
             view['motion_exited'] = event.get('motion_exited') is True
+            view['yaw_sign'] = m.get('yaw_sign')
             view['status_stale'] = bool(m.get('status_stale'))
             view['start_blocker'] = m.get('start_blocker') or ''
+            view['reselect'] = m.get('reselect') is True
+            if 'performance' in view:
+                view['performance'].update(follow_cycle=m.get('cycle'), follow_gap=m.get('gap'))
             view['signals'] = {k:m.get(k) for k in (
-                'frame','age_ms','desired','limited','normalized','sent','sent_age_ms','status_age_ms')}
+                'frame','age_ms','target_valid','target_state','raw','predicted','height','error','rate','vx_px_s',
+                'desired','limited','normalized','sent','sent_age_ms','status_age_ms')}
             view['signals']['ramped'] = (m.get('board') or {}).get('ramped') if not view['status_stale'] else None
-            selectable = ready or (idle and standby and b['mode'] in ('neutral', 'disarmed')
-                                   and m.get('can_select') is True)
-            view.update(state=m['state'], reason=m.get('reason'), selected=m['selected'],
+            selectable = (idle and (b['mode'] == 'neutral' or standby and b['mode'] == 'disarmed')
+                          and m.get('can_select', ready) is True and velocity_free(status))
+            view['takeover_ready'] = bool(idle and standby and not link.simulated
+                and b['mode'] == 'neutral' and b['enabled'] is True and b['healthy'] and not b['fault']
+                and b['velocity_owner'] in ('idle', 'idle_zero', 'external')
+                and not (status.get('service_pending') or status.get('held_joints')
+                         or status.get('joint_test') is not None or view['motion_exited']))
+            view.update(state=m['state'], reason=m.get('reason'), selected=m.get('selected'),
                         running=m['running'], stopping=m['stopping'], ready=ready,
                         standby=standby, selectable=selectable)
     except NotListening:
@@ -198,6 +301,8 @@ def sample(link):
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         view.update(vision='unknown', controller=False, ready=False,
                     vision_error=str(exc) if isinstance(exc, ValueError) else '视觉状态格式不兼容')
+    if 'performance' in view:
+        view['performance']['vision_rtt_ms'] = round((monotonic()-event_started)*1000, 1)
     json.dumps(view, allow_nan=False)
     return view
 
@@ -216,6 +321,9 @@ class Connection:
         self.expected = None
         self.sent_at = self.confirmed_at = 0.
         self.may_run = False
+        self.last_timeout = None
+        self.timeout_at = 0.
+        self.current_timeout = ''
 
     def watch(self):
         while not self.closed.is_set():
@@ -238,6 +346,12 @@ class Connection:
             if generation != self.generation or self.closed.is_set():
                 return
             self.stamp, self.view = stamp, view
+            detail = timing_issue(view)
+            if detail and detail != self.current_timeout:
+                self.timeout_at = monotonic()
+                self.last_timeout = dict(reason=detail, frame=view.get('frame'), timing=view.get('timing'),
+                                         status_age_ms=(view.get('signals') or {}).get('status_age_ms'))
+            self.current_timeout = detail
             controller = view.get('controller')
             b = view.get('board') or {}
             disarmed = (b.get('mode') == 'disarmed' and b.get('enabled') is False
@@ -257,7 +371,7 @@ class Connection:
                     self.confirmed_at = monotonic()
             elif idle and self.pending not in ('start', 'stop'):
                 self.may_run = False
-            walk_ready = b.get('ready') is True and not b.get('blockers')
+            walk_ready = b.get('ready') is True
             neutral = (b.get('mode') == 'neutral' and b.get('enabled') is True
                        and b.get('healthy') is True and not b.get('health_blockers') and not b.get('fault')
                        and (b.get('neutral_remaining_s') == 0 or
@@ -267,12 +381,16 @@ class Connection:
                                controller and (self.link.simulated or view.get('standby')),
                                '视觉已启动'),
                     'end_preview': (view['vision'] == 'off' and not view.get('owned'), '视觉已关闭'),
-                    'select': (controller and view['selected'] == self.expected, '跟随服务已确认预选模型'),
+                    'takeover': (b.get('velocity_owner') == 'reserved', '已接管速度控制，请单独点击启动跟随'),
+                    'select': (controller and not view.get('reselect') and view['selected'] == self.expected, '跟随服务已确认预选模型'),
                     'start': (controller and view['running'], '跟随服务已接受启动'),
                     'neutral': (neutral, '已进入默认姿态，' + ('步态就绪' if walk_ready else '步态未就绪')),
                     'disarm': (disarmed, '已确认卸力'),
                     'confirm_disarm': (disarmed and not b.get('fault'), '板端已确认卸力，未请求使能'),
-                    'stop': (idle, '已停止跟随，已卸力' if disarmed else '已停止跟随，已回到站立待机')}
+                    'stop': (idle, '已停止跟随，已卸力' if disarmed else
+                             '已停止跟随，已回到默认姿态' if neutral else '已停止跟随，等待默认姿态完成')}
+            if not self.pending and self.note == '已停止跟随，等待默认姿态完成' and neutral:
+                self.note = '已停止跟随，已回到默认姿态'
             if self.pending:
                 ok, note = done[self.pending]
                 if self.pending == 'neutral' and b.get('fault'):
@@ -291,7 +409,9 @@ class Connection:
                     self.note, self.pending = note, ''
                     self.confirmed_at = monotonic()
                 elif monotonic()-self.sent_at > {'launch':25,'neutral':15}.get(self.pending,6):
-                    self.note = '操作结果未确认，请检查设备实际状态'
+                    label = {'launch':'视觉启动','neutral':'使能','takeover':'接管控制权','select':'模型预选','start':'启动跟随',
+                             'stop':'停止跟随','end_preview':'关闭视觉'}.get(self.pending, '卸力')
+                    self.note = label + '结果未确认，请检查设备实际状态'
                     self.pending = ''
 
     def snapshot(self):
@@ -302,13 +422,12 @@ class Connection:
             b = view.get('board') or {}
             real = not self.link.simulated and view.get('online') is True
             if stale:
-                reason, record = '设备状态过期，请复查', ''
+                reason, record = '设备状态过期，等待新数据', ''
             elif self.pending:
                 reason, record = '等待操作结果', ''
             else:
                 reason, record = power_review(view, self.may_run)
-            can_neutral = (ok and real and not reason and b.get('mode') == 'disarmed'
-                           and b.get('enabled') is False)
+            can_neutral = ok and real and not reason
             can_disarm = (real and self.pending != 'disarm' and (stale or self.pending == 'neutral' or
                           b.get('mode') != 'disarmed' or b.get('enabled') is not False))
             uncertain = (stale or not view.get('controller') or not view.get('board')
@@ -317,13 +436,18 @@ class Connection:
             if self.confirmed_at and (stale or monotonic()-self.confirmed_at > 8
                                       or (self.may_run and note.startswith('已停止'))):
                 note = ''
+            previous = self.last_timeout
             return dict(view, token=self.token, ip=self.link.ip, simulated=self.link.simulated,
+                        last_timeout=(dict(previous, seconds_ago=round(monotonic()-self.timeout_at))
+                                      if previous else None),
+                        current_timeout='' if stale else self.current_timeout,
                         stale=stale, pending=self.pending, note=note,
                         age_ms=round(1000*(monotonic()-self.stamp)) if self.stamp else None,
                         can_launch=ok and view.get('vision') == 'off' and not view.get('owned') and not self.may_run,
                         can_close=bool(not self.may_run and ok and view.get('owned')),
                         can_select=bool(ok and view.get('gaits') and view.get('selectable') and not self.may_run),
                         can_neutral=bool(can_neutral), neutral_reason=reason,
+                        can_takeover=bool(ok and real and not self.may_run and view.get('takeover_ready')),
                         confirm_disarm_id=(self.link.ip + '/' + record) if real and record else '',
                         can_disarm=bool(can_disarm),
                         can_start=bool(ok and view.get('gaits') and view.get('ready') and not self.may_run),
@@ -339,29 +463,36 @@ class Connection:
             if self.link.simulated or not expected or value != expected:
                 raise ValueError('请重新核对实机 IP 并确认操作')
             if action == 'neutral' or confirm:
-                if not confirm and not view['can_neutral']:
-                    raise ValueError(view['neutral_reason'] or '无法确认使能条件')
+                if view['pending'] or view['stale'] or not view['online']:
+                    raise ValueError(view['neutral_reason'] or '等待设备状态')
                 def invoke():
-                    # Both reads must be fresh, including the time spent waiting on vision.
+                    # A single action reads the two independent SSH channels concurrently.
+                    # Only the fresh snapshot can authorize a write. No cached veto or retry.
                     started = monotonic()
-                    latest = sample(self.link)
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        latest = sample(self.link, event_future=executor.submit(self.link.event))
                     reason, record = power_review(latest, self.may_run)
-                    if not latest.get('online') or monotonic() - started >= STATUS_MAX_AGE:
-                        raise ValueError('使能复查超时，请重新检查连接和机身状态')
+                    elapsed = monotonic() - started
+                    if not latest.get('online') or elapsed >= STATUS_MAX_AGE:
+                        raise ValueError(f'使能请求超时 · 状态已等待 {elapsed*1000:.0f} ms，未下发')
                     if confirm:
                         if not record or self.link.ip + '/' + record != expected:
                             raise ValueError('停机记录或现场状态已变化，请复查')
                         # Explicit torque-off only. Never chain this with a neutral request.
                         self.link.power('disarmed')
                         return
-                    if reason or latest.get('neutral_blocker') != '':
-                        raise ValueError(reason or '无法确认使能条件')
+                    if reason:
+                        raise ValueError(reason)
                     self.link.power('neutral')
             else:
                 # Independent of camera and worker availability.
                 if not view['can_disarm']:
                     raise ValueError('设备已卸力、正在卸力或连接不可用')
                 invoke = lambda: self.link.power('disarmed')
+        elif action == 'takeover' and view['can_takeover']:
+            if value != self.link.ip:
+                raise ValueError('请核对接管设备')
+            invoke = self.link.takeover
         elif action == 'launch' and view['can_launch']:
             # Avoid starting a duplicate if another client opened the port since the last poll.
             try:
@@ -379,11 +510,13 @@ class Connection:
             invoke = self.link.end_preview
         elif action == 'stop' and view['can_stop']:
             invoke = lambda: self.link.control('stop', None)
-        elif action in ('select', 'start') and view['can_select']:
+        elif action in ('select', 'start'):
+            if action == 'select' and not view['can_select']:
+                raise ValueError('请先等待跟随停止并进入待机')
             if not any(g['name'] == value and not g['unavailable'] for g in view['gaits']):
                 raise ValueError('设备未提供此模型或跟随服务尚未适配')
             if action == 'start' and not view['can_start']:
-                raise ValueError('请先在现场确认站立待机和步态就绪')
+                raise ValueError(view.get('start_blocker') or '请先在现场确认站立待机和步态就绪')
             if action == 'start' and value != view['selected']:
                 raise ValueError('预选模型已变化，请重新确认')
             invoke = lambda: self.link.control(action, value)
@@ -398,10 +531,12 @@ class Connection:
                 self.may_run = True
         try:
             invoke()
-        except ValueError:
+        except Exception as exc:
             with self.lock:
                 self.pending = ''
-                self.note = '请求失败或响应丢失，请核对设备实际状态'
+                self.note = str(exc) if isinstance(exc, ValueError) else '请求失败，请核对设备实际状态'
+            if not isinstance(exc, ValueError):
+                raise ValueError(self.note) from exc
             raise
         finally:
             with self.lock:

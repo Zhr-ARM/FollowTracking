@@ -35,9 +35,9 @@
       <div id="d-linked" hidden>
         <strong id="d-target"></strong>
         <span class="small" id="d-age"></span>
-        <button id="d-neutral" aria-describedby="d-enable-reason" disabled>复查使能条件</button>
+        <button id="d-neutral" aria-describedby="d-enable-reason" disabled>使能 · 进入默认姿态</button>
         <button id="d-disarm" style="color:var(--red)" disabled>卸力</button>
-        <button id="d-refresh">刷新状态</button>
+        <button id="d-refresh" title="重新读取设备数据。更新网页版本请用浏览器重新加载。">刷新状态</button>
         <button id="d-disconnect">断开连接</button>
       </div>
     </div>
@@ -53,8 +53,9 @@
       <button id="d-accept">指纹一致，连接一次</button> <button id="d-cancel">取消</button>
     </div>
     <p id="d-error" role="alert" hidden></p>
+    <p id="d-incident" role="status" hidden></p>
     <div id="d-enable" hidden>
-      <strong>使能检查</strong>
+      <strong>使能状态</strong>
       <span id="d-enable-reason" role="status"></span>
       <button id="d-confirm-disarm" hidden>确认卸力</button>
     </div>
@@ -81,6 +82,18 @@
       </section>
       <section id="d-control" class="panel">
         <div class="bar"><h2>跟随控制</h2><button id="d-launch">启动视觉</button></div>
+        <div class="directions" aria-label="指令方向">
+          <div><span id="d-intent-source">期望动作</span><strong id="d-intent-action" data-tone="idle">等待数据</strong>
+            <div class="direction-lamps" id="d-intent-action-lamps" aria-hidden="true"><span>前进</span><span>后退</span><span>左转</span><span>右转</span></div>
+          </div>
+          <div title="板端有效速度指令，未测量实际位移">板端有效指令<strong id="d-effective-action" data-tone="idle">等待数据</strong>
+            <div class="direction-lamps" id="d-effective-action-lamps" aria-hidden="true"><span>前进</span><span>后退</span><span>左转</span><span>右转</span></div>
+          </div>
+        </div>
+        <div id="d-ownership" hidden>
+          <div><span>速度控制</span><strong id="d-owner" role="status">等待读取</strong></div>
+          <button id="d-takeover" type="button" disabled>接管控制权</button>
+        </div>
         <div class="d-model">
           <label for="d-model">行走模型</label>
           <select id="d-model" disabled></select>
@@ -96,16 +109,81 @@
           <button id="d-stop" disabled>停止跟随</button>
         </div>
         <p id="d-note" role="status"></p>
+        <p class="small" id="d-gain-hint" hidden></p>
+        <details id="d-gains" hidden>
+          <summary id="d-gain-status">模型 Kp / Kd</summary>
+          <div><table aria-label="模型和 MCU 各关节 Kp / Kd 对照">
+            <thead><tr><th>关节</th><th>模型 P / D</th><th>MCU P / D</th></tr></thead>
+            <tbody id="d-gain-rows"></tbody>
+          </table></div>
+          <p class="small">MCU 上报的是运行时参数，保留舵机原有标定。</p>
+        </details>
       </section>
     </div>
-    <section class="panel" style="margin-top:14px" aria-label="跟随速度">
-      <div class="bar"><h2>跟随速度</h2><span id="d-speed-info" class="small">未下发</span></div>
+    <section class="panel" id="d-input-panel" aria-label="视觉输入">
+      <div class="bar">
+        <h2>视觉输入</h2><span id="d-input-source" class="small"></span>
+        <span id="d-input-state" data-tone="off">等待视觉</span>
+      </div>
+      <div class="d-input-grid">
+        <div><span>采样帧 · 帧龄</span><strong id="d-input-frame">—</strong><span id="d-input-latest">等待图像</span></div>
+        <div><span>水平偏差 · 左正右负</span><strong id="d-input-error">—</strong>
+          <div class="d-input-track" id="d-error-track"><i hidden></i></div>
+        </div>
+        <div><span>目标横移 · 像素/秒</span><strong id="d-input-vx">—</strong><span id="d-input-rate">偏差变化率 —</span></div>
+        <div><span id="d-height-label">框高占比 · 停止线 60%</span><strong id="d-input-height">—</strong>
+          <div class="d-input-track" id="d-height-track"><i hidden></i></div>
+        </div>
+      </div>
+      <div class="d-input-foot"><span id="d-input-action">等待视觉服务</span><span id="d-input-boxes">原始框高 — · 预测框高 —</span></div>
+    </section>
+    <section id="d-velocity" class="panel" aria-label="跟随速度">
+      <div class="bar"><h2>跟随速度</h2><span id="d-speed-info" class="small">未下发</span>
+        <button id="d-expand" aria-expanded="false" aria-controls="d-speeds">展开全部阶段</button>
+      </div>
       <table aria-label="三轴速度与指令">
         <thead><tr><th>阶段</th><th>vx 前进</th><th>vy 横移</th><th>vtheta 转向</th></tr></thead>
         <tbody id="d-speeds"></tbody>
       </table>
       <p class="small" id="d-speed-meta"></p>
     </section>
+    <details id="d-performance" class="panel">
+      <summary>性能监测 <span class="small" id="d-perf-summary"></span></summary>
+      <div class="d-metrics">
+        <section><h3>跟随控制 · 目标 20 Hz</h3>
+          <dl>
+            <dt>控制周期 / P95</dt><dd id="d-perf-cycle"></dd>
+            <dt>速度下发间隔 / 最大</dt><dd id="d-perf-command"></dd>
+            <dt class="d-live-only">运控 / 视觉接口往返</dt><dd class="d-live-only" id="d-perf-rtt"></dd>
+            <dt class="d-live-only">反馈数据年龄</dt><dd class="d-live-only" id="d-perf-feedback"></dd>
+          </dl>
+        </section>
+        <section><h3 class="d-live-only">关节指令 · 目标 50 Hz</h3><h3 class="d-demo-only">本机步态推理</h3>
+          <dl>
+            <dt class="d-live-only">发包频率</dt><dd class="d-live-only" id="d-perf-hz"></dd>
+            <dt class="d-live-only">发包间隔 / 最大</dt><dd class="d-live-only" id="d-perf-tx"></dd>
+            <dt class="d-live-only">发送调用耗时</dt><dd class="d-live-only" id="d-perf-send"></dd>
+            <dt class="d-live-only">反馈处理间隔 / 最大</dt><dd class="d-live-only" id="d-perf-rx"></dd>
+            <dt class="d-demo-only">模型执行次数</dt><dd class="d-demo-only" id="d-perf-demo-steps"></dd>
+            <dt class="d-live-only">策略阶段 / 推理调用</dt><dt class="d-demo-only">单次推理</dt><dd id="d-perf-infer"></dd>
+          </dl>
+        </section>
+        <section class="d-live-only"><h3>策略线程 · 最近一轮</h3>
+          <dl>
+            <dt>总耗时 / CPU 用时</dt><dd id="d-perf-cpu"></dd>
+            <dt>入口 / 提交等锁</dt><dd id="d-perf-lock"></dd>
+            <dt>调度排队</dt><dd id="d-perf-sched"></dd>
+            <dt>次缺页 / 主缺页</dt><dd id="d-perf-faults"></dd>
+            <dt>本次运行新增看门狗</dt><dd id="d-perf-watchdogs"></dd>
+          </dl>
+        </section>
+      </div>
+      <p class="small" id="d-sampling" hidden></p>
+      <p class="small" id="d-last-timeout" style="color:var(--amber)" hidden></p>
+      <p id="d-perf-spike"></p>
+      <p id="d-perf-history"></p>
+      <p id="d-perf-source" class="small"></p>
+    </details>
     <footer id="d-warning"></footer>
   </div>
   <div id="local-dashboard">
@@ -141,6 +219,14 @@
       <p class="small" id="limits"></p>
       <p class="small" id="policy-status" hidden></p>
       <div class="bar title"><h2>速度链路</h2><span id="frame">—</span></div>
+      <div class="directions" aria-label="指令方向">
+        <div>期望动作<strong id="intent-action" data-tone="idle">等待数据</strong>
+          <div class="direction-lamps" id="intent-action-lamps" aria-hidden="true"><span>前进</span><span>后退</span><span>左转</span><span>右转</span></div>
+        </div>
+        <div title="板端有效速度指令，未测量实际位移">板端有效指令<strong id="effective-action" data-tone="idle">等待数据</strong>
+          <div class="direction-lamps" id="effective-action-lamps" aria-hidden="true"><span>前进</span><span>后退</span><span>左转</span><span>右转</span></div>
+        </div>
+      </div>
       <table>
         <thead><tr><th>阶段</th><th>前进 vx</th><th>横移 vy</th><th>转向 ω</th></tr></thead>
         <tbody id="pipeline"></tbody>
