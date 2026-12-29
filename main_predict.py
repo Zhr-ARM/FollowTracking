@@ -891,7 +891,7 @@ def argument_parser(description=__doc__):
                         help="Measurement noise multiplier, 0.1 to 10. Higher is smoother with more lag.")
     parser.add_argument("--trace-boxes", action="store_true",
                         help="Print raw and output xyxy per frame, including headless. Costs I/O.")
-    parser.add_argument("--pose-model", type=Path, default=MODELS / "yolov8n-pose.onnx")
+    parser.add_argument("--pose-model", type=Path, default=MODELS / "yolov8n-pose_u8s8_conv_qdq.onnx")
     parser.add_argument("--no-wave", action="store_true", help="Original leftmost target selection")
     parser.add_argument("--pose-fps", "--wave-hz", type=float, default=tm.POSE_HZ, help="Maximum sampling rate while selecting")
     parser.add_argument("--wave-span", type=float, default=.25, help="Min movement in shoulder widths")
