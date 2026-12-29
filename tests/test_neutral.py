@@ -114,9 +114,11 @@ class Startup(unittest.TestCase):
 
     def cli(self, *opts):
         with patch.object(sys, 'argv', ['follow.py', '--camera-backend', 'mozi', *opts]), \
+             patch.object(main_predict, 'prepare_models') as prepare, \
              patch.object(main_predict, 'run') as vision, patch.object(motion, 'run') as walk, \
              patch('signal.signal'):
             follow.main()
+            self.assertEqual(prepare.call_count, int('--live' in opts or '--neutral' in opts))
             vision.assert_called_once()
             self.assertEqual(walk.call_count, int('--live' in opts))
 
@@ -133,6 +135,13 @@ class Startup(unittest.TestCase):
         self.api.side_effect = [OFF, {}, RAMP] + [status()]*8
         self.cli('--live')
         self.assertEqual(self.posts(), [ENABLE])
+
+    def test_model_failure_before_enable(self):
+        with patch.object(sys, 'argv', ['follow.py', '--camera-backend', 'mozi', '--live']), \
+             patch.object(main_predict, 'prepare_models', side_effect=RuntimeError("bad model")), \
+             patch('signal.signal'), self.assertRaisesRegex(SystemExit, 'bad model'):
+            follow.main()
+        self.api.assert_not_called()
 
     def test_invalid_arguments(self):
         for options in [('--neutral','--video','a'), ('--live','--neutral'),

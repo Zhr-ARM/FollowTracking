@@ -23,13 +23,13 @@ from urllib.parse import urlsplit
 
 import cv2
 import src.timing as tm
-from src.cpu import add_args, configure_cpus, pin
+from src.cpu import add_args, configure_cpus, pin, pose_helper
 
 HERE = Path(__file__).resolve().parent
 MODELS = HERE / "models"
 
 from demo import start_tracker
-from fusion_core import (Observation, appearance, appearance_distance, match_target,
+from fusion_core import (Observation, TrackGuard, appearance, match_target,
                          catch_up, tracked_box, warp_box, xyxy)
 from src.detector import Detector
 from src.postprocess import box_iou, postprocess
@@ -384,6 +384,41 @@ def tracking_result(tracker, image, threshold):
     return (rect if score >= threshold else None), score, tuple(map(int, xyxy(rect)))
 
 
+class ArmHistory(deque):
+    missed = False
+
+    def miss(self, stamp, limit):
+        # Keep one uncertain sample out of the measurements. Never invent a point.
+        if self.missed or (self and stamp - self[-1][0] > limit):
+            self.clear()
+        self.missed = True
+
+
+def build_gate(args):
+    def create(threads):
+        return WaveGate(args.pose_model, threads, args.wave_span,
+                        args.wave_gap, args.wave_window)
+
+    helper = pose_helper(args)
+    if not helper:
+        return create(args.pose_threads)
+
+    def create_boosted():
+        # ORT's single auxiliary thread inherits this temporary creator's
+        # low priority and CPU 0. The calling inference worker stays on CPU 1.
+        prioritize_tracking(10, helper)
+        return create(2)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="pose-init") as pool:
+            gate = pool.submit(create_boosted).result()
+        print("[pose] CPU 1 + low-priority helper on CPU 0", file=sys.stderr)
+        return gate
+    except (OSError, RuntimeError) as exc:
+        print(f"[pose] single thread fallback: {exc}", file=sys.stderr)
+        return create(1)
+
+
 class WaveGate:
     def __init__(self, path, threads, span, max_gap=tm.WAVE_GAP_LOCAL, window=tm.WAVE_WINDOW_LOCAL):
         import numpy as np
@@ -396,6 +431,7 @@ class WaveGate:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = threads
         opts.inter_op_num_threads = 1
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
         self.session = ort.InferenceSession(str(path), sess_options=opts,
                                             providers=["CPUExecutionProvider"])
         inp = self.session.get_inputs()[0]
@@ -470,23 +506,31 @@ class WaveGate:
         current, winners = [], []
         for j, (box, score, k) in enumerate(found):
             links = pairs[j]
-            arms = [deque(), deque()]
+            arms = [ArmHistory(), ArmHistory()]
             if len(links) == 1 and sum(links[0] in a for a in pairs) == 1:
                 arms = self.previous[links[0]][1]
             current.append((box, arms))
             width = math.hypot(float(k[5][0]-k[6][0]), float(k[5][1]-k[6][1]))
-            if (min(k[5][2], k[6][2]) < .40 or width < .10*(box[3]-box[1])
-                    or any(i != j and box_iou(box, b) > .38 for i,(b,_,_) in enumerate(found))):
+            if any(i != j and box_iou(box, b) > .38 for i,(b,_,_) in enumerate(found)):
                 for points in arms:
                     points.clear()
+                continue
+            if min(k[5][2], k[6][2]) < .40 or width < .10*(box[3]-box[1]):
+                for points in arms:
+                    points.miss(stamp, self.max_gap)
                 continue
             for side, points in enumerate(arms):
                 # COCO 左右肩5/6、肘7/8、腕9/10。用肩宽归一化以减弱人的整体移动。
                 shoulder, elbow, wrist = k[5+side], k[7+side], k[9+side]
-                if (min(wrist[2], elbow[2]) < .45 or wrist[1] >= shoulder[1]
-                        or wrist[1] >= elbow[1]):
+                if min(wrist[2], elbow[2]) < .45:
+                    points.miss(stamp, self.max_gap)
+                    continue
+                if wrist[1] >= shoulder[1] or wrist[1] >= elbow[1]:
                     points.clear()
                     continue
+                if points and stamp - points[-1][0] > self.max_gap:
+                    points.clear()
+                points.missed = False
                 offset = float(wrist[0]-shoulder[0]) / width
                 points.append((stamp, offset))
                 while points and stamp - points[0][0] > self.window:
@@ -602,10 +646,8 @@ def print_follow(obs):
     print("[follow] " + " ".join(f"{k}={show(v)}" for k,v in obs.items()), flush=True)
 
 
-def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
-    calibration = MoziBearing(args.mozi_intrinsics) if args.mozi_intrinsics else None
-    verified_at = last_output_state = None
-    next_output = 0.0
+def prepare_models(args):
+    """Do the blocking ORT session construction before starting live control."""
     cv2.setNumThreads(args.threads)
     inference = getattr(args, 'cpu_plan', {}).get('inference')
     # ORT workers inherit the creator's mask at session construction.
@@ -613,10 +655,19 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
     try:
         pin(inference)
         detector = Detector(args.model, args.yolo_threads)
-        gate = (WaveGate(args.pose_model, args.pose_threads, args.wave_span,
-                         args.wave_gap, args.wave_window) if not args.no_wave else None)
+        gate = build_gate(args) if not args.no_wave else None
     finally:
         pin(restore)
+    return detector, gate
+
+
+def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
+    calibration = MoziBearing(args.mozi_intrinsics) if args.mozi_intrinsics else None
+    verified_at = last_output_state = None
+    next_output = 0.0
+    inference = getattr(args, 'cpu_plan', {}).get('inference')
+    # Transfer ownership. Retaining the tuple would keep the Pose helper alive.
+    detector, gate = vars(args).pop('_prepared_models', None) or prepare_models(args)
     if gate is not None:
         print("Raise one wrist above shoulder and wave sideways.", flush=True)
     cap = cv2.VideoCapture()
@@ -625,6 +676,8 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
     web = None
     preview = None if args.headless else preview_class()
     target = None
+    guard = TrackGuard()
+    wave_selected_at = None
     smoother = None if args.no_kalman else OutputKalman(args.kf_noise, kf_gap)
     # 仅在推理期间保存稀疏的回放帧。淘汰旧图像不影响目标或追踪器。
     history = deque(maxlen=18)
@@ -685,10 +738,14 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                 if box is None:
                     # 保留 NanoTrack，下一帧仍可恢复；同时立即请求 YOLO 找回。
                     next_detect = 0.
+                    guard.next_check = 0.
+                else:
+                    guard.check(target, frame, box)
 
             if future is not None and future.done():
                 age = monotonic() - sample.time
                 last_yolo_frame = sample.number
+                selecting = gate is not None
                 if gate is not None:
                     found, yolo_ms = future.result()
                     pose_times.append(monotonic())
@@ -700,7 +757,8 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                                               people=len(found), **gate.debug)), flush=True)
                     if chosen is not None:
                         b, conf, _ = chosen
-                        target = Observation(b, conf, appearance(sample.image, b))
+                        wave_selected_at = monotonic()
+                        target = Observation(b, conf, appearance(sample.image, b)).lock()
                         print("Wave locked: ID 1. Pose inference stopped.", flush=True)
                     match = target
                 else:
@@ -711,7 +769,11 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                     perf.add("yolo", yolo_ms)
                     for key, value in stages.items():
                         perf.add(key, value)
+                    if guard.blocked:
+                        hint = None
                     match = match_target(observations, target, hint, sample.image.shape)
+                    if target is not None and match is None:
+                        guard.missed(observations, wave=not args.no_wave)
                     boxes = [[1 if obs is match else -(i+1), *obs.box, round(obs.score, 2)]
                              for i, obs in enumerate(observations)]
                     last_action = "yolo-miss" if target else "waiting"
@@ -727,43 +789,52 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                         "phase": "pose" if gate else "detect",
                         **(gate.debug if gate else {}),
                     })
-                # 检测仅用于建立、校正或找回目标。漏检、回放失败均不覆盖当前框。
+                # Keep the NanoTrack instance for preview; only verified boxes reach KF.
                 if match is not None:
                     gate = None
                     overlap = box_iou(hint, match.box) if hint else 0.
                     if box is None or overlap < .18:
                         before_replay = monotonic()
-                        trial, recovered = catch_up(sample, match, history, frame, args.min_track_score)
+                        trial, recovered = catch_up(sample, match, history, frame,
+                                                    args.min_track_score, wave=selecting, target=target)
                         perf.add("catch_up", (monotonic() - before_replay) * 1000)
                         if trial is not None:
                             tracker, box = trial, recovered
                             acquisitions += 1
                             restart_filter = True
                             last_action = "yolo-acquire"
+                            if wave_selected_at is not None:
+                                perf.add("wave_to_track", (monotonic()-wave_selected_at)*1000)
+                                wave_selected_at = None
                         else:
                             last_action = "catch-up-miss"
-                            next_detect = 0.
+                            guard.blocked = last_action
+                            if box is None:
+                                next_detect = 0.
                     elif overlap < .78:
                         adjusted = warp_box(match.box, hint, xyxy(box), image.shape)
-                        if adjusted is not None:
+                        if adjusted is not None and guard.matches(target, frame, adjusted):
                             tracker, box = start_tracker(image, adjusted), adjusted
                             repairs += 1
                             restart_filter = True
                             last_action = "yolo-correct"
                         else:
-                            last_action = "keep-nano"
+                            guard.blocked = last_action = "id-correction-rejected"
                     else:
                         last_action = "yolo-confirm"
+                        if not guard.matches(target, frame, box):
+                            guard.blocked = last_action = "id-confirm-rejected"
 
-                    if restart_filter or (box is not None and overlap >= .78):
+                    if restart_filter or last_action == "yolo-confirm":
                         if target is None or target.feature is None:
-                            target = match
+                            target = match.lock()
                         else:
-                            target.box = match.box
-                            if appearance_distance(target.feature, match.feature) < .32:
-                                target.feature = .88 * target.feature + .12 * match.feature
+                            target.confirm(match, trusted=last_action == "yolo-confirm" and len(boxes) == 1)
+                        guard.confirmed(box, frame.time)
                         verified_at = sample.time
                         next_detect = sample.time + args.locked_interval
+                if guard.blocked:
+                    last_action = guard.blocked
                 perf.event(last_action)
                 if args.trace and gate is None:
                     print(json.dumps(dict(event=last_action, frame=count, yolo_frame=last_yolo_frame,
@@ -772,7 +843,7 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                 history.clear()
 
             if future is None and frame.time >= next_detect:
-                sample, hint = frame, xyxy(box) if box is not None else None
+                sample, hint = frame, xyxy(box) if box is not None and not guard.blocked else None
                 if gate is not None:
                     future = pool.submit(gate.infer, sample)
                     interval = 1 / args.pose_fps
@@ -780,6 +851,9 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                     future = pool.submit(detect, detector, sample, args.confidence)
                     interval = args.locked_interval if box is not None else args.interval
                 next_detect = frame.time + interval
+            if guard.blocked:
+                last_action = guard.blocked
+                box = None
             # 输出与跟踪状态分离，避免滤波结果再次反馈给身份匹配和跟踪校正。
             raw_box = tuple(map(int, xyxy(box))) if box is not None else None
             if smoother is None:
@@ -877,7 +951,7 @@ def argument_parser(description=__doc__):
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--yolo-threads", type=int, default=1)
     parser.add_argument("--pose-threads", type=int,
-                        help="Pose ORT threads, defaults to --yolo-threads; tune independently")
+                        help="Set a fixed Pose thread count. Mozi auto adds a low-priority helper during selection only. Use 1 to disable.")
     parser.add_argument("--yolo-nice", type=int, default=None, help="Linux scheduler priority reduction for the YOLO worker.")
     parser.add_argument("--interval", type=float, default=tm.YOLO_INTERVAL, help="YOLO interval while looking for target 1.")
     parser.add_argument("--locked-interval", type=float, default=tm.YOLO_LOCKED_INTERVAL, help="YOLO interval while NanoTrack has a valid box.")
@@ -911,6 +985,7 @@ def parse_args(parser):
         args.model = MODELS / default_model_name(args.rotate)
     if args.yolo_nice is None:
         args.yolo_nice = int(args.camera_backend == "mozi" and not args.video)
+    args.auto_pose = args.pose_threads is None and args.yolo_threads == 1
     if args.pose_threads is None:
         args.pose_threads = args.yolo_threads
     if args.wave_gap is None:

@@ -367,7 +367,8 @@ class WebStandby(unittest.TestCase):
             sleep(.08)
             self.assertFalse(out.motion_exited)
 
-        with patch.object(follow.vision, 'run', vision), patch.object(motion, 'api', api), \
+        with patch.object(follow.vision, 'prepare_models'), \
+             patch.object(follow.vision, 'run', vision), patch.object(motion, 'api', api), \
                 patch.object(motion, 'ensure_neutral', side_effect=AssertionError('no arm')):
             follow.run(self.args())
         self.assertTrue(calls)

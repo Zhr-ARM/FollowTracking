@@ -7,6 +7,8 @@
 YOLO_INTERVAL = 1.0  # 搜索目标时检测提交间隔
 YOLO_LOCKED_INTERVAL = 1.7  # 已追踪时检测提交间隔
 HISTORY_INTERVAL = 0.15  # 历史图像采样间隔
+FAST_HANDOFF = 0.40  # 仅新鲜的挥手帧先尝试直接跟到当前帧
+ID_INTERVAL = 0.35  # 两次 YOLO 之间的轻量外观抽查间隔
 
 # ==============================
 # 2. 挥手识别
@@ -25,7 +27,7 @@ WAVE_MIN_DURATION = 0.35  # 挥手动作最短持续时间
 POSE_HZ = 10.0  # Pose 提交频率上限
 KF_MAX_GAP = 1.5  # KF 两次真实有效观测最大间隔，超出重新初始化
 KF_PREDICT_TIME = 0.5  # 仅限制速度外推时长，超出后使用观测框
-KF_OUTPUT_HZ = 30  # 预测发布频率，不是机器人指令频率
+KF_OUTPUT_HZ = 20  # 仅控制预测发布，实机取样仍由 CONTROL_PERIOD 独立调度
 BOX_TIMEOUT = 3.0  # 网页保留最后框的时间，不允许据此运动
 
 # ==============================

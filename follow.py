@@ -359,6 +359,8 @@ def run(args):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, interrupt)
     try:
+        if not args.demo and (args.neutral or args.live or output.session.standby):
+            args._prepared_models = vision.prepare_models(args)
         if args.neutral or args.live:
             try:
                 motion.ensure_neutral(live=args.live, policy=args.policy)

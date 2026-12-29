@@ -47,7 +47,7 @@ class Tracking(unittest.TestCase):
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             pool.return_value.submit.side_effect = submit
             gate.return_value.select.return_value = ((self.person.box, .9, None), 'wave-selected')
-            catch.side_effect = ([(None, None)] if wave else []) + [(object(), self.rect)]
+            catch.side_effect = ([(None, None)] if wave else []) + [(object(), self.rect)] * len(detections)
             args = vision.parse_args(vision.argument_parser())
             vision.run(args, lambda obs, *_: samples.append(obs))
         return samples
@@ -71,3 +71,13 @@ class Tracking(unittest.TestCase):
         same = Observation((75, 5, 95, 45), .8, self.person.feature)
         self.assertIsNone(match_target([other], self.person, None, self.image.shape))
         self.assertIs(match_target([other, same], self.person, None, self.image.shape), same)
+
+    def test_drift_suppresses_control_until_matching_detection(self):
+        wrong = Observation(self.person.box, .99, appearance(self.image+255, self.person.box))
+        tracks = [(self.rect, .94)] * 3
+        detections = [([self.person], 10, {}), ([wrong], 10, {}), ([], 10, {}),
+                      ([self.person], 10, {}), ([], 10, {})]
+        samples = self.replay(tracks, detections)
+        self.assertEqual([s['valid'] for s in samples], [False, True, False, False, True])
+        self.assertEqual(samples[2]['state'], 'lost')
+        self.assertIsNone(samples[2]['center_px'])

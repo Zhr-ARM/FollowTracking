@@ -35,6 +35,19 @@ def pin(mask):
             raise RuntimeError(f'CPU affinity mismatch: {mask}')
 
 
+def pose_helper(args):
+    """Auto Mozi only. Explicit thread counts or affinity masks take precedence."""
+    if (args.no_wave or args.camera_backend != 'mozi' or args.video
+            or getattr(args, 'demo', False) or not getattr(args, 'auto_pose', False)
+            or any(getattr(args, role + '_cpus') != 'auto'
+                   for role in ('vision', 'inference', 'motion'))):
+        return None
+    plan = getattr(args, 'cpu_plan', {})
+    if plan.get('vision') == [0, 1] and plan.get('inference') == [1]:
+        return [0]
+    return None
+
+
 def configure_cpus(parser, args):
     roles = ('vision', 'inference', 'motion')
     specs = {k: getattr(args, k + '_cpus') for k in roles}
