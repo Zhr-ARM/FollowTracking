@@ -1,0 +1,4 @@
+# Workstation dependencies. Keep the board's vendor OpenCV/GStreamer build.
+numpy
+opencv-contrib-python>=4.8
+onnxruntime

@@ -9,12 +9,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-import follow
-import motion
-from src.demo_board import DemoBoard
-from src.gaits import registry
-from src.session import FollowSession
-from test_neutral import status
+from motion_follow_me import follow
+from motion_follow_me.mozi import motion
+from debug.simulation.demo_board import DemoBoard
+from motion_follow_me.controller.gaits import registry
+from motion_follow_me.session import FollowSession
+from motion_follow_me.tests.test_neutral import status
 
 
 def make_output():

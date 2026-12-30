@@ -9,14 +9,14 @@ from pathlib import Path
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
-import follow
-import motion
-from src.demo_board import POLICIES
-from src.devices import Connection, DeviceManager
-from src.gaits import registry
-from src.robot_link import HostChanged, NotListening, PinnedHost, PREVIEW, RobotLink, Untrusted, validate
-from test_follow_session import make_output, observe
-from test_neutral import status
+from motion_follow_me import follow
+from motion_follow_me.mozi import motion
+from debug.simulation.demo_board import POLICIES
+from debug.devices.devices import Connection, DeviceManager
+from motion_follow_me.controller.gaits import registry
+from debug.devices.robot_link import HostChanged, NotListening, PinnedHost, PREVIEW, RobotLink, Untrusted, validate
+from tests.test_follow_session import make_output, observe
+from motion_follow_me.tests.test_neutral import status
 
 
 class Fixture:

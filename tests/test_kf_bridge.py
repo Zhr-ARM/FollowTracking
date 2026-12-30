@@ -8,13 +8,13 @@ from unittest.mock import patch
 
 import numpy as np
 
-import follow
-import main_predict as vision
-from control import FollowController
-from fusion_core import Observation, appearance, xyxy
-from src.gaits import Gait, Velocity
-from src.perception import TargetState
-from test_follow_session import make_output
+from motion_follow_me import follow
+from vision_follow_me import pipeline as vision
+from motion_follow_me.controller.control import FollowController
+from vision_follow_me.tracking.matching import Observation, appearance, xyxy
+from motion_follow_me.controller.gaits import Gait, Velocity
+from vision_follow_me import TargetState
+from tests.test_follow_session import make_output
 
 
 class Bridge(TestCase):

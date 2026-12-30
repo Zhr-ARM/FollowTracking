@@ -1,0 +1,21 @@
+    <section class="panel commands">
+      <div class="bar"><h2>行走模型</h2><span id="ready">—</span></div>
+      <label>预选模型<select id="policy" disabled aria-label="预选行走模型"></select></label>
+      <div class="bar">板端当前 <b id="active">—</b><span id="mode">—</span></div>
+      <p class="small" id="limits"></p>
+      <p class="small" id="policy-status" hidden></p>
+      <div class="bar title"><h2>速度链路</h2><span id="frame">—</span></div>
+      <div class="directions" aria-label="指令方向">
+        <div>期望动作<strong id="intent-action" data-tone="idle">等待数据</strong>
+          <div class="direction-lamps" id="intent-action-lamps" aria-hidden="true"><span>前进</span><span>后退</span><span>左转</span><span>右转</span></div>
+        </div>
+        <div title="板端有效速度指令，未测量实际位移">板端有效指令<strong id="effective-action" data-tone="idle">等待数据</strong>
+          <div class="direction-lamps" id="effective-action-lamps" aria-hidden="true"><span>前进</span><span>后退</span><span>左转</span><span>右转</span></div>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>阶段</th><th>前进 vx</th><th>横移 vy</th><th>转向 ω</th></tr></thead>
+        <tbody id="pipeline"></tbody>
+      </table>
+      <p class="small">线速度 m/s，角速度 rad/s。归一化值范围 ±1。板端回读为异步指令快照，非实测走速。</p>
+    </section>

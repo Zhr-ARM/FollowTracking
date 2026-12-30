@@ -6,16 +6,16 @@ from importlib.util import find_spec
 
 import numpy as np
 
-import follow
-import main_predict as vision
-import motion
-from src.demo_board import POLICIES, policy
-from src.gaits import registry
+from motion_follow_me import follow
+from vision_follow_me import pipeline as vision
+from motion_follow_me.mozi import motion
+from debug.simulation.demo_board import POLICIES, policy
+from motion_follow_me.controller.gaits import registry
 if find_spec('paramiko'):
-    from src.devices import Connection
-    from src.robot_link import RobotLink
-from test_follow_session import make_output
-from test_neutral import status
+    from debug.devices.devices import Connection
+    from debug.devices.robot_link import RobotLink
+from tests.test_follow_session import make_output
+from motion_follow_me.tests.test_neutral import status
 
 
 class Preview(unittest.TestCase):

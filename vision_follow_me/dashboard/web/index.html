@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NanoTrack · mozi</title>
+<style>
+:root { color-scheme: dark; font-family: system-ui, sans-serif; }
+body { max-width: 800px; margin: 28px auto; padding: 0 16px; background: #101419; color: #edf4f6; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+h1 { font-size: 1.5rem; margin: 0; }
+canvas { width: 100%; margin-top: 14px; background: #20262e; border-radius: 8px; touch-action: none; cursor: crosshair; }
+button { padding: 8px 14px; border: 1px solid #3e505d; border-radius: 6px; background: #26333e; color: inherit; cursor: pointer; }
+p { color: #bdc9d1; font-size: .95rem; }
+#metrics { font-variant-numeric: tabular-nums; color: #e0f1ed; }
+</style>
+<header><h1>NanoTrack · mozi</h1><button id="reset">清除目标</button></header>
+<canvas id="image" width="512" height="384" aria-label="摄像头画面"></canvas>
+<p id="metrics" aria-live="polite">等待摄像头</p>
+<p id="message">在画面上拖动选框，松开后开始跟踪。</p>
+<script>
+const canvas = document.getElementById("image");
+const ctx = canvas.getContext("2d");
+const metrics = document.getElementById("metrics");
+const message = document.getElementById("message");
+let bitmap, stats, drag, busy = false;
+
+async function post(route, data) {
+    const response = await fetch(route, {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(data),
+    });
+    if (!response.ok) throw new Error(await response.text());
+}
+function render() {
+    if (!bitmap) return;
+    ctx.drawImage(bitmap, 0, 0);
+    const box = drag?.box ?? (stats.status === "tracking" ? stats.box : null);
+    if (!box) return;
+    ctx.strokeStyle = "#48e0a5";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(...box);
+}
+const labels = {ready: "等待选框", tracking: "跟踪中", searching: "正在确认目标", lost: "目标丢失"};
+async function refresh() {
+    if (!drag && !busy) {
+        try {
+            const response = await fetch("/frame.jpg");
+            if (response.ok) {
+                const next = JSON.parse(response.headers.get("X-Tracking"));
+                const blob = await response.blob();
+                if (stats?.frame === next.frame || drag || busy) return;
+                const image = await createImageBitmap(blob);
+                if (drag || busy) { image.close(); return; }
+                const previous = bitmap;
+                bitmap = image;
+                stats = next;
+                if (canvas.width !== image.width || canvas.height !== image.height) {
+                    canvas.width = image.width;
+                    canvas.height = image.height;
+                }
+                render();
+                previous?.close();
+                metrics.textContent = [
+                    labels[stats.status], stats.size.join(" × "),
+                    stats.fps == null ? null : stats.fps.toFixed(1) + " FPS",
+                    stats.track_ms == null ? null : stats.track_ms.toFixed(1) + " ms 跟踪",
+                    stats.score == null ? null : "置信度 " + stats.score.toFixed(2),
+                ].filter(Boolean).join("  ·  ");
+            }
+        } catch (_) {
+            metrics.textContent = "连接暂时中断，正在重试";
+        }
+    }
+}
+async function poll() {
+    try { await refresh(); } finally { setTimeout(poll, 90); }
+}
+function point(event) {
+    const rect = canvas.getBoundingClientRect();
+    return [
+        Math.max(0, Math.min(canvas.width, Math.round((event.clientX - rect.left) * canvas.width / rect.width))),
+        Math.max(0, Math.min(canvas.height, Math.round((event.clientY - rect.top) * canvas.height / rect.height))),
+    ];
+}
+canvas.addEventListener("pointerdown", event => {
+    if (!stats || drag || busy || event.button !== 0) return;
+    const start = point(event);
+    canvas.setPointerCapture(event.pointerId);
+    const frame = stats.frame;
+    drag = {start, frame, box: [start[0], start[1], 0, 0], pin: post("/pin", {frame}).then(() => null, error => error)};
+});
+canvas.addEventListener("pointermove", event => {
+    if (!drag) return;
+    const [x, y] = point(event);
+    const [sx, sy] = drag.start;
+    drag.box = [Math.min(x, sx), Math.min(y, sy), Math.abs(x - sx), Math.abs(y - sy)];
+    render();
+});
+canvas.addEventListener("pointerup", async () => {
+    if (!drag) return;
+    const selection = drag;
+    drag = null;
+    busy = true;
+    try {
+        const error = await selection.pin;
+        if (error) throw error;
+        await post("/track", {frame: selection.frame, box: selection.box});
+        message.textContent = "目标已选定。可以重新拖框更换目标。";
+    } catch (error) {
+        message.textContent = error.message;
+    } finally {
+        busy = false;
+    }
+});
+canvas.addEventListener("pointercancel", () => { drag = null; render(); });
+document.getElementById("reset").onclick = async () => {
+    try {
+        await post("/reset", {});
+        message.textContent = "在画面上拖动选框，松开后开始跟踪。";
+    } catch (error) { message.textContent = error.message; }
+};
+poll();
+</script>

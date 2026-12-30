@@ -1,0 +1,3 @@
+# For workstation management and optional Runtime simulation tests
+paramiko>=3
+ahrs==0.4.0

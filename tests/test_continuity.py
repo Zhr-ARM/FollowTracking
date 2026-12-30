@@ -5,14 +5,15 @@ import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
-from src.session import FollowSession
-from src.gaits import registry
+from motion_follow_me.session import FollowSession
+from motion_follow_me.controller.gaits import registry
 
-import follow
-import main_predict
-import motion
-from control import command, proposal
-from test_neutral import status
+from vision_follow_me.estimation.prediction import estimate
+from motion_follow_me import follow
+from vision_follow_me import pipeline as main_predict
+from motion_follow_me.mozi import motion
+from motion_follow_me.controller.control import command, proposal
+from motion_follow_me.tests.test_neutral import status
 
 
 class DirectControl(unittest.TestCase):
@@ -60,7 +61,7 @@ class FollowLoop(unittest.TestCase):
             return dict(valid=True, frame=step, age_ms=40, size=(1000, 1000),
                         raw_box=(100, 200, 420, 627), pred_height_ratio=.427, pred_ex_left=.48)
 
-        output.current = current
+        output.get_target = lambda: motion.TargetState.read(current(True))
         monitor = motion.StatusMonitor(output.session, api)
         with patch.object(motion, 'monotonic', lambda: now):
             loop = motion.MotionLoop(output, api, monitor)
@@ -110,10 +111,10 @@ class Publishing(unittest.TestCase):
                        read_mono_s=t,received_at=t)
             out.accept(obs,b,b,(1200,1600),v)
             out.tick()
-            self.assertTrue(follow.estimate(out.sample,t+.41,.5)['valid'])
+            self.assertTrue(estimate(out.sample,t+.41,.5)['valid'])
         self.assertEqual(kf.samples,10)
-        self.assertTrue(follow.estimate(out.sample, t+1.999, .5)['valid'])
-        self.assertEqual(follow.estimate(out.sample, t+2., .5)['state'], 'lost')
+        self.assertTrue(estimate(out.sample, t+1.999, .5)['valid'])
+        self.assertEqual(estimate(out.sample, t+2., .5)['state'], 'lost')
 
     def test_edge_and_small_box_after_long_gap(self):
         out = self.output(io.StringIO())
@@ -123,10 +124,10 @@ class Publishing(unittest.TestCase):
         for v in (None, [(30, -500), (960, 0), (60, 0), (80, 0)]):
             out.accept(obs, b, b, (1000, 1000), v)
             out.tick()
-            d = follow.estimate(out.sample, 100.1, .5)
+            d = estimate(out.sample, 100.1, .5)
             self.assertEqual(d['pred_box'], list(b))
             self.assertGreater(command(d)['vtheta'], 0)
-            stale = follow.estimate(out.sample, 107, 10)
+            stale = estimate(out.sample, 107, 10)
             self.assertEqual(command(stale), motion.ZERO)
 
     def test_prediction_horizon_is_not_a_stop_timer(self):
@@ -136,7 +137,7 @@ class Publishing(unittest.TestCase):
                    processing_ms=40, read_mono_s=10, received_at=10)
         out.accept(obs, b, b, (1000, 1000), [(500, 20), (500, 0), (400, 0), (400, 0)])
         out.tick()
-        d = follow.estimate(out.sample, 10.3, .1)
+        d = estimate(out.sample, 10.3, .1)
         self.assertGreater(d['pred_cx'], 500)
         self.assertGreater(command(d)['vx'], 0)
 
@@ -157,4 +158,3 @@ class Publishing(unittest.TestCase):
         finally:
             release.set()
             out.close()
-

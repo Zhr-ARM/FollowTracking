@@ -4,10 +4,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from src.demo_board import DemoBoard
-from src.demo_policy import GRIPPERS, load_grippers
-from src.gaits import Velocity, select
-from src.session import FollowSession
+from debug.simulation.demo_board import DemoBoard
+from debug.simulation.demo_policy import GRIPPERS, load_grippers
+from motion_follow_me.controller.gaits import Velocity, select
+from motion_follow_me.session import FollowSession
 
 
 class DemoGrippers(unittest.TestCase):

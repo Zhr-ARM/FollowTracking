@@ -9,13 +9,14 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import numpy as np
-import main_predict as vision
-from control import FollowController
-from fusion_core import Observation, appearance
-from src.follow_log import FollowLog
-from src.gaits import Gait, Velocity
-from src.perception import TargetState, estimate
-from test_follow_session import make_output, observe
+from vision_follow_me import pipeline as vision
+from motion_follow_me.controller.control import FollowController
+from vision_follow_me.tracking.matching import Observation, appearance
+from motion_follow_me.follow_log import FollowLog
+from motion_follow_me.controller.gaits import Gait, Velocity
+from vision_follow_me.estimation.prediction import estimate
+from vision_follow_me import TargetState
+from tests.test_follow_session import make_output, observe
 
 
 class Trend(TestCase):

@@ -2,10 +2,10 @@
 from unittest import TestCase
 from unittest.mock import Mock, call, patch
 
-from src.devices import Connection, DeviceManager
-from src.robot_link import NotListening
-from src.timing import STATUS_MAX_AGE
-from test_neutral import status
+from debug.devices.devices import Connection, DeviceManager
+from debug.devices.robot_link import NotListening
+from motion_follow_me.config.timing import STATUS_MAX_AGE
+from motion_follow_me.tests.test_neutral import status
 
 
 class EnableReview(TestCase):
@@ -121,7 +121,7 @@ class EnableReview(TestCase):
         self.link.power.assert_called_once_with('neutral')
 
     def test_tilted_neutral_is_allowed_but_walking_is_not(self):
-        from motion import start_blocker
+        from motion_follow_me.mozi.motion import start_blocker
         self.board.update(projected_gravity=[-.84, .2, -.5])
         self.assertTrue(self.read()['can_neutral'])
         self.c.command('neutral', self.link.ip)
@@ -282,7 +282,7 @@ class EnableReview(TestCase):
             clock[0] += STATUS_MAX_AGE + .01
             return dict(live=True, motion=self.motion)
         self.link.event.side_effect = slow_event
-        with patch('src.devices.monotonic', side_effect=lambda: clock[0]):
+        with patch('debug.devices.devices.monotonic', side_effect=lambda: clock[0]):
             with self.assertRaisesRegex(ValueError, '超时'):
                 self.c.command('neutral', self.link.ip)
         self.link.power.assert_not_called()

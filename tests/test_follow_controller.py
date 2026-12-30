@@ -5,12 +5,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from control import ACCEL, MAX_LINEAR, MAX_YAW, YAW_ACCEL, FollowController
-from src import cpu
-from src.gaits import Gait, Velocity, registry, select
-from src.demo_board import POLICIES, policy
-from src.perception import TargetState, estimate
-from src.timing import CONTROL_PERIOD
+from motion_follow_me.controller.control import ACCEL, MAX_LINEAR, MAX_YAW, YAW_ACCEL, FollowController
+from vision_follow_me.utils import cpu
+from motion_follow_me.controller.gaits import Gait, Velocity, registry, select
+from debug.simulation.demo_board import POLICIES, policy
+from vision_follow_me.estimation.prediction import estimate
+from vision_follow_me import TargetState
+from motion_follow_me.config.timing import CONTROL_PERIOD
 
 
 class Perception(unittest.TestCase):
@@ -185,10 +186,10 @@ class CpuPlan(unittest.TestCase):
                                camera_backend='mozi', video=None, threads=1, yolo_threads=1,
                                pose_threads=1, yolo_nice=1)
         parser = argparse.ArgumentParser()
-        with patch('src.cpu.sys.platform', 'linux'), patch('src.cpu.os.sched_setaffinity', create=True) as pin, \
-                patch('src.cpu.os.sched_getaffinity', create=True,
+        with patch('vision_follow_me.utils.cpu.sys.platform', 'linux'), patch('vision_follow_me.utils.cpu.os.sched_setaffinity', create=True) as pin, \
+                patch('vision_follow_me.utils.cpu.os.sched_getaffinity', create=True,
                       side_effect=[{0,1,2,3}, {0,1}, {0,1,2,3}]), \
-                patch('src.cpu.Path.iterdir', return_value=[]):
+                patch('vision_follow_me.utils.cpu.Path.iterdir', return_value=[]):
             cpu.configure_cpus(parser, args)
             self.assertEqual(args.cpu_plan, dict(vision=[0,1], inference=[1], motion=[0]))
             pin.assert_called_once_with(0, [0,1])

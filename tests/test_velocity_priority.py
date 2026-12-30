@@ -2,11 +2,11 @@
 from time import monotonic
 from unittest import TestCase
 import numpy as np
-import main_predict as vision
-import motion
-from test_follow_session import make_output
-from test_neutral import status
-from src.gaits import registry,velocity_free
+from vision_follow_me import pipeline as vision
+from motion_follow_me.mozi import motion
+from tests.test_follow_session import make_output
+from motion_follow_me.tests.test_neutral import status
+from motion_follow_me.controller.gaits import registry,velocity_free
 
 class Gestures(TestCase):
     def setUp(self):
