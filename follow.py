@@ -4,7 +4,6 @@ The original camera/tracker modules and main_predict.py must be beside this file
 Vision only by default. --neutral enables the default pose. --live also enables following.
 """
 import argparse
-from collections import Counter
 from contextlib import redirect_stdout
 import json
 import math
@@ -16,40 +15,14 @@ import time
 import main_predict as vision
 import motion
 import src.timing as tm
-from src.perception import estimate, project
+from src.perception import estimate
 from src.session import FollowSession
+from src.follow_log import FollowLog, LOG_PATH
 from src import dashboard
 from src.gaits import DEFAULT
-from control import TARGET_HEIGHT, TOO_CLOSE, YAW_SIGN, YAW_START
+from control import TARGET_HEIGHT, YAW_SIGN, YAW_START
 
 clock=time.monotonic
-BOX_TIMEOUT = tm.BOX_TIMEOUT  # 从最后一次可靠观测计时。只影响输出框，不延长控制有效期。
-
-def display_box(result, anchor, now, horizon):
-    """补帧不回写 KF，不更改 valid。外推到上限后只保留最后位置。"""
-    if result['valid']:
-        source = {'predicted':'kf', 'coasting':'kf-bridge'}.get(result['state'], 'observed')
-        return result['pred_box'], source, result['age_ms']
-    if anchor is None:
-        return None, 'none', None
-    stamp, box, velocity = anchor
-    age = now - stamp
-    if not 0 <= age < BOX_TIMEOUT:
-        return None, 'none', None
-    age_ms = round(age*1000, 1)
-    if not velocity:
-        return list(box), 'held', age_ms
-    # 每次都从最后一份 KF 状态按时间计算，避免多次积分和虚假更新。
-    cx, cy, w, h = project(velocity, min(age, horizon))
-    width, height = result['size']
-    if not all(map(math.isfinite,(cx,cy,w,h))) or not (1 <= w <= width and 1 <= h <= height):
-        return list(box), 'held', age_ms
-    x = min(max(0., cx-w/2), width-w)
-    y = min(max(0., cy-h/2), height-h)
-    p = [round(float(i),2) for i in (x,y,x+w,y+h)]
-    if x != cx-w/2 or y != cy-h/2:
-        return p, 'edge', age_ms
-    return p, 'coast' if age <= horizon else 'held', age_ms
 
 
 class PredictionOutput:
@@ -69,44 +42,91 @@ class PredictionOutput:
         self.skipped = 0
         self.latest=self.raw=None
         self.sent = None
-        self.sample = self.anchor = None
-        self.last_input = None
+        self.sample = self.control = None
+        self.pending = {}
+        self.kf = None if getattr(args, 'no_kalman', False) else vision.OutputKalman(
+            getattr(args, 'kf_noise', 1.), self.gap)
         self.closed=threading.Event()
         self.worker=threading.Thread(target=self.publish, name='kf-publish', daemon=True)
         self.sink=args.sink
         self.writer=threading.Thread(target=self.write_latest, name='kf-stdout', daemon=True)
 
-    def accept(self,obs,raw,box,size,motion):
+    def measure(self, source, frame, coords, track_ms=None):
+        """Queue one real observation. Never retain the image or re-use a result."""
+        h, w = frame.image.shape[:2]
+        arrived = clock()
+        obs = dict(frame=frame.number, read_mono_s=frame.time, source=source,
+                   received_at=arrived, processing_ms=round((arrived-frame.time)*1000, 1),
+                   track_ms=track_ms, valid=True, target_id=1)
+        self.accept(obs, coords, None, (w, h), None)
+
+    def accept(self, obs, raw, box, size, motion):
+        # The demo can supply an already filtered box and velocity.
+        if not obs.get('valid') or obs.get('target_id') != 1 or raw is None:
+            return
+        x1, y1, x2, y2 = map(float, raw)
+        if not (0 <= x1 < x2 <= size[0] and 0 <= y1 < y2 <= size[1]):
+            return
+        obs = dict(obs)
+        source = obs.setdefault('source', 'track')
         with self.changed:
-            # Keep camera sequencing separate from the last real KF measurement.
-            stamp = obs['read_mono_s']
-            gap = None if self.last_input is None else round(1000*(stamp-self.last_input[0]),1)
-            ordered = self.last_input is not None and stamp > self.last_input[0] and obs['frame'] > self.last_input[1]
-            self.last_input = stamp, obs['frame']
-            if (obs.get('target_id') not in (None, 1) or obs['state'] in ('reset', 'stopped')
-                    or self.sample and (gap < 0 or tuple(size) != self.sample[3])):
-                self.anchor = None
-            if (obs.get('kf_miss') and not obs.get('blocked') and not obs['valid']
-                    and obs['state'] == 'lost' and obs.get('target_id') == 1 and ordered
-                    and self.sample and tuple(size) == self.sample[3]
-                    and (obs.get('candidate_height') or 0.) < TOO_CLOSE):
-                prior, last_raw, last_box, _, velocity, last_gap = self.sample
-                age = stamp - prior['read_mono_s']
-                if (prior['valid'] and prior['target_id'] == 1 and velocity and last_raw and last_box
-                        and 0 < age < min(self.gap, self.horizon, tm.KF_COAST_TIME, tm.OBS_MAX_AGE)):
-                    # Same frame number, timestamp and measured height. Repeated
-                    # predictions cannot create a new confirmation or extend expiry.
-                    self.sample = (dict(prior, state='coasting'), last_raw, last_box,
-                                   tuple(size), velocity, last_gap)
-                    return
-            self.sample = (dict(obs), raw, box, tuple(size), motion, gap)
-            observed = box if box is not None else raw
-            if obs['valid'] and obs['state'] == 'tracking' and obs['target_id'] == 1 and observed is not None:
-                x1, y1, x2, y2 = map(float, observed)
-                if all(map(math.isfinite, (x1,y1,x2,y2))) and max(x1,0) < min(x2,size[0]) and max(y1,0) < min(y2,size[1]):
-                    visible = (max(0,x1),max(0,y1),min(size[0],x2),min(size[1],y2))
-                    velocity = tuple((float(x),float(v)) for x,v in motion) if motion else None
-                    self.anchor = (obs['read_mono_s'], visible, velocity)
+            if 'received_at' not in obs:
+                obs['received_at'] = clock()
+            self.pending[source] = obs, (x1, y1, x2, y2), box, tuple(size), motion
+
+    def switch_tracking(self):
+        """Called between inference jobs so old results cannot enter the new KF."""
+        with self.session.lock:
+            mode = self.session.pending_tracking
+            if mode is None:
+                return None
+            with self.changed:
+                self.pending.clear()
+                self.sample = self.control = self.latest = self.raw = None
+                self.images.clear()
+                if self.kf is not None:
+                    self.kf.reset()
+            self.session.tracking = mode
+            self.session.pending_tracking = None
+            return mode
+
+    def tick(self):
+        """Single owner of the KF. Consume both slots once per independent tick."""
+        with self.changed:
+            return self._tick(clock())
+
+    def _tick(self, now):
+        pending, self.pending = self.pending, {}
+        chosen = pending.get('track') or pending.get('yolo')
+        if chosen:
+            obs, raw, box, size, motion = chosen
+            # Count silence from the last arrival, even when track wins this tick.
+            stamp = max(value[0]['received_at'] for value in pending.values())
+            # Keep the YOLO hit even when Track supplies this tick's KF box.
+            if 'yolo' in pending:
+                obs['yolo_at'] = pending['yolo'][0]['received_at']
+            else:
+                obs['yolo_at'] = self.sample[0]['yolo_at'] if self.sample else stamp
+            obs['received_at'] = stamp
+            dt = None if self.sample is None else stamp-self.sample[0]['received_at']
+            if box is None:
+                if self.kf is None:
+                    box = raw
+                else:
+                    x, y, right, bottom = raw
+                    box = self.kf.update((x, y, right-x, bottom-y), stamp, size[::-1],
+                                         restart=dt is None or dt >= tm.KF_LOST_AFTER)
+                    if self.kf.samples >= 2:
+                        motion = tuple(a[:2] for a in self.kf.axes)
+            self.sample = obs, raw, box, size, motion, None if dt is None else round(dt*1000, 1)
+        result = estimate(self.sample, now, self.horizon)
+        if result['valid']:
+            raw = result['raw_box']
+            result['raw_height'] = (raw[3]-raw[1])/result['size'][1]
+            if not chosen:
+                result['state'] = 'coasting'
+        self.control = result
+        return now, result
 
     def image(self,key,number):
         with self.changed:
@@ -150,13 +170,8 @@ class PredictionOutput:
 
     def current(self, *, control=False):
         with self.changed:
-            if not control:
-                if self.latest is None:
-                    return dict(seq=0,state='starting',valid=False)
-                return dict(self.latest)
-            sample = self.sample
-        # 与 JSON 复用同一预测函数，但用运控取样时刻，避免排队或阻塞在 stdout。
-        return estimate(sample, clock(), self.horizon)
+            value = self.control if control else self.latest
+            return dict(value) if value is not None else dict(seq=0, state='waiting', valid=False)
 
     def next_packet(self,last,web):
         with self.changed:
@@ -188,40 +203,41 @@ class PredictionOutput:
         return data
 
     def publish(self):
+        try:
+            self._publish()
+        finally:
+            # A failed publisher must also stop the motion worker.
+            self.closed.set()
+
+    def _publish(self):
         interval=1./self.args.kf_hz
         due=clock()
         previous=mark=None
         n=good=seq=written_at_mark=0
         deltas=[]
-        gaps=Counter()
         while not self.closed.is_set():
-            with self.changed:
-                sample, anchor = self.sample, self.anchor
-            t=clock()
-            result=estimate(sample,t,self.horizon)
-            box, source, box_age = display_box(result, anchor, t, self.horizon)
-            if not result['valid'] and box is not None:
-                gaps[result['state']] += 1
+            t, result = self.tick()
+            box = result.get('pred_box')
             seq+=1
             data=dict(seq=seq,t_mono_s=round(t,6),frame=result.get('frame'),
                       read_mono_s=result.get('read_mono_s'),age_ms=result.get('age_ms'),
                       gap_ms=result.get('gap_ms'),size=result.get('size'),
                       processing_ms=result.get('processing_ms'),track_ms=result.get('track_ms'),
-                      verify_age_ms=result.get('verify_age_ms'),
+                      measurement=result.get('measurement'),silence_ms=result.get('silence_ms'),
                       state=result['state'],valid=result['valid'],pred_box=box,blocked=result.get('blocked'),
-                      box_source=source,box_age_ms=box_age,
+                      box_source='kf' if box else 'none',box_age_ms=result.get('silence_ms'),
                       cx=result.get('pred_cx'),cy=None,vx_px_s=None,vy_px_s=None,
                       ex_left=result.get('pred_ex_left'),height_ratio=result.get('pred_height_ratio'))
-            raw = result.get('raw_box') if result['valid'] and result['state'] != 'coasting' else None
+            raw = result.get('raw_box') if result['valid'] else None
             if result['valid']:
                 y1,y2=data['pred_box'][1::2]
                 data.update(cy=round((y1+y2)/2,2),vx_px_s=result['vx_px_s'],
-                            vy_px_s=result['vy_px_s'])
-            elif box is not None:
-                x1, y1, x2, y2 = box
-                w, h = data['size']
-                data.update(cx=round((x1+x2)/2,2), cy=round((y1+y2)/2,2),
-                            ex_left=round(1-(x1+x2)/w,5), height_ratio=round((y2-y1)/h,5))
+                            vy_px_s=result['vy_px_s'], height_rate=result['height_rate'])
+            self.session.trace('kf', frame=data['frame'], state=data['state'], source=data['measurement'],
+                               size=data['size'], box=box, height=data['height_ratio'], error=data['ex_left'],
+                               height_rate=data.get('height_rate'), vx_px_s=data['vx_px_s'],
+                               age_ms=data['age_ms'], silence_ms=data['silence_ms'],
+                               yolo_silence_ms=result.get('yolo_silence_ms'))
             if not self.session.controllable:
                 self.session.preview_tick(result, t)
             if previous is not None:
@@ -242,11 +258,9 @@ class PredictionOutput:
                     self.p95=round(sorted(deltas)[math.ceil(n*.95)-1],2)
                 self.changed.notify_all()
             if report:
-                detail = ' '.join(f'{name}={n}' for name,n in gaps.items()) or '-'
-                gaps.clear()
                 self.report = (f"[KF-OUT] publish={self.rate}Hz written={self.write_rate}Hz valid={self.valid_rate}Hz "
                       f"p95={self.p95}ms seq={seq} frame={data['frame']} "
-                      f"{data['state']} age={data['age_ms']}ms xy=({data['cx']},{data['cy']}) bridge_ticks[{detail}]")
+                      f"{data['state']} age={data['age_ms']}ms xy=({data['cx']},{data['cy']}) source={data['measurement']}")
                 mark=t
                 n=good=0
                 deltas.clear()
@@ -272,17 +286,12 @@ def three_view(base, output):
                 return None
             frame, status = live
             if status.get('status') == 'lost':
-                with output.changed:
-                    sample = output.sample
-                    latest_input = output.last_input
-                if (sample and sample[0]['state'] == 'coasting' and latest_input
-                        and latest_input[1] == frame.number and estimate(sample, clock(), output.horizon)['valid']):
-                    # Overlay the prediction at image time, never a later frame's box.
-                    at_frame = estimate(sample, frame.time, output.horizon)
+                kf = output.current(control=True)
+                if kf['valid'] and kf['size'] == (frame.image.shape[1], frame.image.shape[0]):
                     payload, meta = self.jpeg('live')
-                    if at_frame['valid'] and meta.get('frame') == frame.number:
+                    if meta.get('frame') == frame.number:
                         return payload, dict(meta, source='kf', event='kf-bridge', status='tracking',
-                                             box=at_frame['pred_box'], raw_box=None, score=None)
+                                             box=kf['pred_box'], raw_box=None, score=None)
             candidate = self.get('yolo')
             if (not any(status.get(k) for k in ('preview_box','box','raw_box'))
                     and status.get('status') != 'tracking' and candidate and candidate[1].get('boxes')
@@ -360,13 +369,14 @@ def three_view(base, output):
     return ThreeView
 
 
-def run(args):
-    """main_predict owns capture, wave selection, tracking and the KF."""
+def run(args, log=None):
+    """Vision supplies measurements. The publisher owns the follow KF."""
     paths = (args.model,) if args.no_wave else (args.model, args.pose_model)
     for path in (() if args.demo else paths):
         if not path.is_file():
             raise SystemExit(f'Missing model: {path}')
     output = PredictionOutput(args)
+    output.session.log = log
     controller = None
     if args.demo:
         from src.demo_board import DemoBoard
@@ -386,7 +396,9 @@ def run(args):
         def interrupt(*_):
             output.closed.set()
             raise KeyboardInterrupt
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, 'SIGHUP', None)):
+            if sig is None:
+                continue
             signal.signal(sig, interrupt)
     try:
         if not args.demo and (args.neutral or args.live or output.session.standby):
@@ -396,6 +408,9 @@ def run(args):
                 motion.ensure_neutral(live=args.live, policy=args.policy)
             except Exception as exc:
                 raise SystemExit(f'[motion] 启动中止 · {exc}。请核对实际使能状态，程序不会自动卸力。') from exc
+        if log:
+            log('run', tracking=output.session.tracking, gait=output.session.selected,
+                live=args.live, demo=args.demo, kf_hz=args.kf_hz)
         output.start()
         if controller:
             label = 'DEMO' if args.demo else 'WEB-STANDBY' if output.session.standby else 'LIVE'
@@ -408,7 +423,8 @@ def run(args):
             from src.demo_board import run as run_demo
             run_demo(output, preview)
         else:
-            vision.run(args, output.accept, output.gap, preview)
+            vision.run(args, preview_class=preview, measure=output.measure,
+                       switch_tracking=output.switch_tracking, trace=output.session.trace)
     except (OSError, RuntimeError, ValueError, vision.cv2.error) as exc:
         raise SystemExit(f'Follow: {exc}') from exc
     finally:
@@ -457,8 +473,9 @@ def main():
         parser.error('--policy requires --live or --demo')
     vision.configure_cpus(parser, args)
     args.sink=sys.stdout
-    with redirect_stdout(sys.stderr):
-        run(args)
+    with redirect_stdout(sys.stderr), FollowLog() as log:
+        print(f'[log] {LOG_PATH}', file=sys.stderr, flush=True)
+        run(args, log)
 
 
 if __name__=='__main__':

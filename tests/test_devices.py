@@ -350,8 +350,8 @@ class WebStandby(unittest.TestCase):
             calls.append((path,body))
             return board
 
-        def vision(args, accept, gap, preview):
-            out = accept.__self__
+        def vision(args, preview_class, measure, switch_tracking, trace=None):
+            out = measure.__self__
             end = monotonic()+1
             while not out.session.snapshot()['can_select'] and monotonic()<end:
                 sleep(.01)

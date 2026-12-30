@@ -86,9 +86,17 @@ function diagnostic(name, value){
   if(node.textContent!==value) node.textContent=value;
 }
 
+const trackingButtons=document.querySelectorAll('[data-tracking]');
+for(const btn of trackingButtons) btn.onclick=()=>send('tracking',btn.dataset.tracking);
+
 function controls(){
   const m=packet?.motion;
-  const canStart=online && !busy && m?.can_start;
+  const canStart=online && !busy && m?.can_start && !m.pending_tracking;
+  for(const btn of trackingButtons){
+    btn.disabled=!online || busy || !m || m.running || m.stopping || !!m.pending_tracking ||
+      m.state==='FAULT' || btn.dataset.tracking===m.tracking;
+    btn.setAttribute('aria-pressed',String(btn.dataset.tracking===m?.tracking));
+  }
   $('policy').disabled=!(online && !busy && (m?.can_select ?? m?.can_start));
   $('start').disabled=!canStart || !$('policy').value || $('policy').selectedOptions[0]?.disabled;
   $('stop').disabled=!m?.controllable || (!m.running && !m.stopping && online);
@@ -126,6 +134,9 @@ function render(s){
   online=true;
   lastSeen=performance.now();
   $('simulation').hidden=!m.demo;
+  $('tracking').hidden=$('tracking-hint').hidden=m.demo || !m.tracking;
+  show('tracking-hint',m.pending_tracking?'正在切换追踪模式…':
+    m.tracking==='largest'?'自动跟随画面中人体框最大的人，目标可能随场景变化。':'举手左右挥动，选定跟随目标。');
   for(const btn of scenes) btn.setAttribute('aria-pressed',String(btn.dataset.scene===m.scene));
   show('conn',m.demo?'离线演示 · 模拟数据':s.live?'实机模式':s.neutral?'站立预览':'仅预览');
   $('conn').style.color=s.live?'var(--amber)':'var(--blue)';
@@ -134,7 +145,8 @@ function render(s){
     ['LOST','WAIT_GAIT','STOPPING'].includes(state)?'var(--amber)':state==='FOLLOWING'?'var(--mint)':'var(--blue)');
   show('phase',(phases[state]||state)+' · '+state);
   show('elapsed',m.duration.toFixed(1)+' s');
-  show('reason',(m.controllable?'':'仅计算 · ')+m.reason+(stale?' · 板端数据过期':''));
+  const reason=state==='IDLE' && !stale && m.start_blocker ? m.start_blocker : m.reason;
+  show('reason',(m.controllable?'':'仅计算 · ')+reason+(stale?' · 板端数据过期':''));
   show('foot',m.demo?'内存模拟板端与目标，不连接相机或机器人。':
     s.live?'停止跟随会请求零速并尝试返回站立，电机仍可能使能。关闭网页不会停止跟随。':
     '当前页面不会下发速度或切换模型。');
@@ -170,7 +182,7 @@ function render(s){
   $('pipeline').rows[5].style.color=b.ramped?'':'var(--mint)';
   show('frame',m.frame?'控制帧 #'+m.frame:'等待控制帧');
   show('source',m.demo?'场景模拟':(s.backend||'—')+' · '+(s.size?.join(' × ')||'—'));
-  show('offset',s.valid?'水平偏差 '+fmt(s.ex_left):'目标无效');
+  show('offset',s.valid?'水平偏差 '+fmt(s.ex_left):s.state==='lost'?'目标丢失':'等待目标');
   show('raw',pct(s.valid?s.raw_height:null));
   show('pred',pct(s.valid?s.height_ratio:null));
   show('used',pct(m.height));
@@ -192,6 +204,7 @@ function render(s){
   diagnostic('视觉发布 / 间隔 P95',(s.publish_hz??'—')+' Hz / '+ms(s.p95));
   diagnostic('CPU 视觉 / 推理 / 运控',[m.cpu.vision,m.cpu.inference,m.cpu.motion].map(cpu).join(' / '));
   diagnostic('最小电压 / 最高舵机温度',stale||!b.mode?'—':(b.battery??'—')+' V / '+(b.temperature??'—')+' °C');
+  diagnostic('设备提示',stale||!b.mode?'—':b.warnings?.join(' · ')||'无');
   diagnostic('左偏转向符号 / 输入时效',m.yaw_sign+' / '+(!b.mode||stale?'未知':b.input_fresh?'有效':'无新指令'));
   const transition=JSON.stringify(m.events);
   if(transition!==eventKey){
@@ -311,12 +324,11 @@ function drawCamera(){
     g.strokeStyle=color;g.lineWidth=2/scale;g.setLineDash(dash?[7/scale,5/scale]:[]);
     g.strokeRect(a,b,c-a,d-b);
   }
-  const same=demo||s.frame===imageMeta.frame;
   box(demo?s.raw_box:imageMeta.raw_box,'#7abaff',false);
   if(s.valid && iw===s.size[0] && ih===s.size[1])box(s.pred_box,'#69e3bb',true);
   g.restore();
   show('label',(demo?'模拟目标':('图像 #'+imageMeta.frame))+(s.valid?
-    (s.state==='coasting'?' · KF 短时接续 #'+s.frame:same?' · 追踪':' · 最新预测 #'+s.frame):' · 目标无效'));
+    (s.state==='coasting'?' · KF 预测 #'+s.frame:s.measurement==='yolo'?' · YOLO → KF':' · Track → KF'):s.state==='lost'?' · 目标丢失':' · 等待目标'));
 }
 function disconnect(){
   online=false;

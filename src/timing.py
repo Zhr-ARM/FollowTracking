@@ -25,11 +25,12 @@ WAVE_MIN_DURATION = 0.35  # 挥手动作最短持续时间
 # ==============================
 
 POSE_HZ = 10.0  # Pose 提交频率上限
-KF_MAX_GAP = 1.5  # KF 两次真实有效观测最大间隔，超出重新初始化
-KF_PREDICT_TIME = 0.5  # 仅限制速度外推时长，超出后使用观测框
-KF_COAST_TIME = 0.50  # 已跟随时短暂漏帧的上限，同时受 OBS_MAX_AGE 和 --predict-ms 限制
+KF_LOST_AFTER = 2.0  # 两路均无目标观测
+YOLO_LOST_AFTER = 7.0  # NanoTrack 仍有结果时也需要 YOLO 再次命中目标
+KF_MAX_GAP = KF_LOST_AFTER  # 独立视觉模式的滤波重置间隔
+KF_PREDICT_TIME = KF_LOST_AFTER  # 默认持续外推到丢失
+KF_JUMP_WINDOW = 0.50  # 仅用于判断一次尺度异常是否接近预测位置
 KF_OUTPUT_HZ = 20  # 仅控制预测发布，实机取样仍由 CONTROL_PERIOD 独立调度
-BOX_TIMEOUT = 3.0  # 网页保留最后框的时间，不允许据此运动
 
 # ==============================
 # 4. 运动控制
@@ -40,7 +41,6 @@ STATUS_PERIOD = 0.10  # 独立状态线程
 STATUS_MAX_AGE = 0.25  # 从状态请求开始计时
 COMMAND_TIMEOUT = 0.12  # 单次速度 POST socket 超时
 CONTROL_MAX_GAP = 0.25  # 超过此间隔禁止续发非零指令
-OBS_MAX_AGE = 0.50  # 实机真实观测最大年龄，超出发零速
 
 # ==============================
 # 5. 硬件通信与保护

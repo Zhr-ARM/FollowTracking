@@ -3,7 +3,7 @@ from concurrent.futures import Future
 from contextlib import redirect_stdout, redirect_stderr
 import io
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -81,3 +81,56 @@ class Tracking(unittest.TestCase):
         self.assertEqual([s['valid'] for s in samples], [False, True, False, False, True])
         self.assertEqual(samples[2]['state'], 'lost')
         self.assertIsNone(samples[2]['center_px'])
+
+
+class LargestPerson(unittest.TestCase):
+    def test_size_wins_over_score_previous_target_and_leftmost(self):
+        frame = vision.Frame(1, 0., np.zeros((80, 100, 3), np.uint8))
+        # Small high-confidence person, larger person, non-person and weak box.
+        output = np.zeros((1, 84, 4), np.float32)
+        output[0, :6, :] = np.array([[15,35,10,30,.99,0], [70,40,40,60,.65,0],
+                                      [50,40,100,80,.7,.9], [50,40,90,70,.2,0]]).T
+        detector = Mock(input_size=(100, 80))
+        detector.infer.return_value = output
+        send = Mock()
+        old = Observation((10,20,20,50), .99, None)
+        with patch.object(vision, 'appearance', side_effect=AssertionError('appearance')), \
+                patch.object(vision, 'match_target', side_effect=AssertionError('match')):
+            def infer():
+                return vision.detect_for_follow(detector, frame, .4, old, old.box, send, True)[3]
+            winner = infer()
+            self.assertEqual(winner.box, (50,10,90,70))
+            self.assertIsNone(winner.feature)
+            send.assert_called_once_with('yolo', frame, winner.box)
+            output[0, 2:4, 1] = (8, 20)
+            self.assertEqual(infer().box, old.box)
+            output.fill(0)
+            self.assertIsNone(infer())
+            self.assertEqual(send.call_count, 2)
+
+    def test_turn_around_uses_track_without_template_or_pose(self):
+        image = np.zeros((80, 100, 3), np.uint8)
+        person = Observation((20,10,50,70), .8, None)
+        detected = Future()
+        detected.set_result(([person], 40., {}, person))
+        tracker = Mock()
+        tracker.update.return_value = (True, (20,10,30,60))
+        tracker.getTrackingScore.return_value = .92
+        send, trace = Mock(), Mock()
+        argv = ['follow.py', '--headless', '--no-wave', '--frames', '4']
+        with patch('sys.argv', argv), patch.object(vision, 'Detector'), \
+                patch.object(vision, 'build_gate', side_effect=AssertionError('pose')), \
+                patch.object(vision, 'capture', return_value=Mock(side_effect=[image,image,255-image,255-image])), \
+                patch.object(vision, 'ThreadPoolExecutor') as pool, \
+                patch('fusion_core.start_tracker', return_value=tracker), \
+                patch('fusion_core.appearance', side_effect=AssertionError('appearance')), \
+                patch('fusion_core.TrackGuard.matches', side_effect=AssertionError('identity')), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            pool.return_value.submit.side_effect = [detected, Future()]
+            vision.run(vision.parse_args(vision.argument_parser()), measure=send, trace=trace)
+        tracks = [c.kwargs for c in trace.call_args_list if c.args == ('nanotrack',)]
+        self.assertEqual([r['accepted'] for r in tracks], [True, True])
+        self.assertEqual(tracks[0]['box'], (20,10,50,70))
+        self.assertEqual(tracks[0]['score'], .92)
+        self.assertEqual([c.args[0] for c in send.call_args_list], ['track','track'])
+        self.assertEqual(tracker.update.call_count, 3)

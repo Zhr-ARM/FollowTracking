@@ -98,8 +98,8 @@ if (document.body.hasAttribute('data-devices')) {
       '可查看板端模型。要切换模型或启停跟随，设备需运行支持网页控制的跟随服务。';
     if(s.stopping)return '正在停止跟随，请等待运控回到站立待机。';
     if(draft&&s.running)return '已暂存下一次的选择，当前步态不变。停止跟随后请点「预选模型」提交。';
-    if(s.running&&s.state==='LOST')return (s.reason||'目标丢失')+'。等待连续两帧新的有效观测。';
-    if(s.running)return s.state==='WAIT_TARGET'?'已启动，等待锁定。请单人举手向一侧挥动，连续两帧目标有效后才会计算行走指令。':
+    if(s.running&&s.state==='LOST')return (s.reason||'目标丢失')+'。收到目标的下一次 KF 输出后恢复。';
+    if(s.running)return s.state==='WAIT_TARGET'?'已启动，等待锁定。请单人举手向一侧挥动，收到 KF 输出后计算行走指令。':
       s.state==='WAIT_STATUS'?(s.reason||'正在等待新的板端状态')+'。保持跟随，状态和目标恢复后自动继续。':
       '跟随已启动。切换模型前请先停止跟随并等待回到站立待机。';
     if(s.board_error)return s.board_error+'。暂时无法确认步态。';
@@ -160,12 +160,12 @@ if (document.body.hasAttribute('data-devices')) {
     }
     const waiting=usingControl&&s.state==='WAIT_STATUS';
     const tag=offline?'状态过期':!latest?'等待视觉':waiting?'等待板端':
-      valid?(state==='coasting'?'KF 短时接续':'输入有效'):state==='expired'?'观测已过期':state==='lost'?'目标丢失':'等待有效目标';
+      valid?(state==='coasting'?'KF 预测':'输入有效'):state==='lost'?'目标丢失':'等待有效目标';
     show('d-input-state',tag);
     $('d-input-state').dataset.tone=valid&&!waiting?'ok':latest?'warn':'off';
     show('d-input-source',offline||!latest?'':usingControl?'本次速度决策所用数据':'视觉预览 · 未用于跟随');
     show('d-input-frame',frame==null?'—':'#'+frame+' · '+ms(age));
-    show('d-input-latest',latest?.frame==null?'等待图像':'最新视觉 #'+latest.frame+' · '+(latest.valid?'有效':'无效'));
+    show('d-input-latest',latest?.frame==null?'等待图像':'最新视觉 #'+latest.frame+' · '+(latest.valid?'KF':latest.state==='lost'?'目标丢失':'等待目标'));
     show('d-input-error',!Number.isFinite(err)?'—':(err>0?'偏左 ':err<0?'偏右 ':'居中 ')+signed(err,3));
     marker('d-error-track',Number.isFinite(err)?(1-err)/2:null);
     show('d-input-vx',!Number.isFinite(vx)?'—':(vx>0?'向右 ':vx<0?'向左 ':'')+signed(vx,1));
@@ -248,8 +248,8 @@ if (document.body.hasAttribute('data-devices')) {
     if(!$('d-sampling'))return;
     const t=s.timing, last=s.last_timeout;
     $('d-sampling').hidden=offline||!t;
-    if(!offline&&t)show('d-sampling','视觉帧龄 '+ms(t.age_ms)+' / '+ms(t.obs_limit_ms)+
-      ' · 帧间隔 '+ms(t.gap_ms)+' · 处理耗时 '+ms(t.processing_ms)+
+    if(!offline&&t)show('d-sampling','无新观测 '+ms(t.silence_ms)+' / '+ms(t.loss_ms)+' · 图像帧龄 '+ms(t.age_ms)+
+      ' · 观测间隔 '+ms(t.gap_ms)+' · 处理耗时 '+ms(t.processing_ms)+
       (s.controller?' · 运控状态年龄 '+ms(sig.status_age_ms)+' / '+ms(t.status_limit_ms):''));
     $('d-last-timeout').hidden=!last||!!s.current_timeout;
     if(last)show('d-last-timeout','最近一次采到超时 · '+last.seconds_ago+' 秒前 · '+last.reason+
@@ -374,6 +374,7 @@ if (document.body.hasAttribute('data-devices')) {
     show('d-network',sim?'内存模拟 · 无网络请求':!stale&&b?'运控往返 '+ms(b.rtt_ms):'5070ti → 机器人');
     badge('d-runtime',stale?'未知':b?(b.enabled?'已使能':'未使能')+' · '+b.mode:'未连接',stale||!b||b.fault?'bad':b.healthy?'ok':'warn');
     show('d-power',stale?'等待回读':b?[b.battery==null?'':b.battery+' V',b.temperature==null?'':b.temperature+' °C',
+      b.voltage_issue,...(b.warnings||[]),
       !b.healthy?'运控异常':b.fault?'有停机记录':b.previous_stop?'上次校准超时':b.ready?'步态就绪':'步态未就绪'].filter(Boolean).join(' · '):s.board_error);
     const visionLabel={off:s.owned?'启动中':'未启动',preview:'仅预览',live:sim?'模拟视觉':'运行中',legacy:'旧版运行中',unknown:'无法读取'};
     badge('d-vision',stale?'未知':visionLabel[s.vision]||'检测中',stale||s.vision==='unknown'?'bad':s.vision==='off'?'':'ok');
@@ -582,7 +583,7 @@ if (document.body.hasAttribute('data-devices')) {
       outline(box.slice(1,5),'#ffc47c','候选 '+(i+1)+score);
     });
     const bridge=tracked&&m.source==='kf';
-    const label=bridge?'KF 短时接续':tracked?'跟踪中 · ID 1':weak?'跟踪框 · 仅预览':lost?'目标丢失':count?'识别到 '+count+' 人':'未识别到人';
+    const label=bridge?'KF 预测':tracked?'跟踪中 · ID 1':weak?'跟踪框 · 仅预览':lost?'目标丢失':count?'识别到 '+count+' 人':'未识别到人';
     const action=tracked?'已锁定目标':weak?'等待重新确认':lost?'正在寻找原目标':m.event==='wave-ambiguous'?'多人挥手，请单人重试':
       waving?(count?'等待挥手选人':'正在识别人形'):'正在检测目标';
     let detail='帧 #'+(m.frame??'—');

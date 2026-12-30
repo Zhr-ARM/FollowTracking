@@ -32,7 +32,8 @@ class Startup(unittest.TestCase):
         self.t = 0.
         def advance(dt):
             self.t += dt
-        for context in (patch.object(motion, 'sleep', advance),
+        for context in (patch.object(follow, 'FollowLog'),
+                        patch.object(motion, 'sleep', advance),
                         patch.object(motion, 'monotonic', lambda: self.t),
                         patch.object(motion, 'HTTPConnection', side_effect=AssertionError('network')),
                         patch.object(motion, 'api'), redirect_stderr(io.StringIO())):
@@ -62,9 +63,9 @@ class Startup(unittest.TestCase):
 
     def test_bad_start(self):
         for bad in [dict(mode='walk'), dict(mode='hold'), dict(input_fresh=True),
-                    dict(imu_sample_fresh=False), dict(servo_errors=['overload']),
+                    dict(imu_sample_fresh=False), dict(health_blockers=['joints_offline']),
                     dict(fault='fault'),
-                    dict(battery_min_v=7.1), dict(servo_max_temp_c=70),
+                    dict(battery_min_v=7.1), dict(battery_min_v=7.2),
                     dict(active_velocity_policy='another'), dict(runaway_needs_neutral=True)]:
             with self.subTest(bad=bad):
                 self.api.return_value = {**OFF, **bad}
@@ -78,19 +79,22 @@ class Startup(unittest.TestCase):
         motion.ensure_neutral(live=True)
         self.assertEqual(self.posts(), [])
 
-    def test_recent_servo_error(self):
-        errors = [dict(id=23, seen=['encoder'], count=2, recent=[]),
-                  dict(id=40, seen=['encoder'], count=2, recent=['encoder'])]
-        self.api.return_value = {**OFF, 'servo_errors':errors}
-        with self.assertRaisesRegex(RuntimeError, 'ID 40.*encoder'):
-            motion.ensure_neutral(live=True)
-        self.assertEqual(self.posts(), [])
+    def test_advisories_do_not_block_entry_or_start(self):
+        notes = dict(servo_errors=[dict(id=42, recent=['encoder']), dict(id=43, recent=[])],
+                     gyro_drift_warning=dict(drifting=True), servo_max_temp_c=66)
+        s = status(**notes)
+        self.api.side_effect = [dict(OFF, **notes), {}, s]
+        motion.ensure_neutral(live=True)
+        self.assertEqual(self.posts(), [ENABLE])
+        self.assertEqual(motion.start_blocker(s), '')
+        self.assertEqual(motion.robot_warnings(s), ['舵机 42 encoder', '舵机温度 66 °C', 'IMU 陀螺仪漂移'])
 
     def test_detailed_start_failure(self):
-        for s, msg in [(status(servo_errors=[dict(id=23, seen=['encoder'])]), '时效'),
-                       (status(imu_sample_fresh=False), 'IMU 数据超时'),
+        for s, msg in [(status(imu_sample_fresh=False), 'IMU 数据超时'),
                        (status(battery_min_v=7.0), '7.0 V'),
-                       (status(servo_max_temp_c=70), '70 °C')]:
+                       (status(battery_min_v=None), '无法确认电池电压'),
+                       (status(battery_low_warn_v=float('nan')), '无法确认电池电压'),
+                       (status(health_blockers=['imu_stale']), 'imu_stale')]:
             with self.subTest(msg=msg), self.assertRaisesRegex(RuntimeError, msg):
                 motion._check_start(s)
 

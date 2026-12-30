@@ -66,14 +66,30 @@ class Prewalk(unittest.TestCase):
         box = (400,300,600,700)
         self.o.accept(dict(frame=frame,state='tracking',target_id=1,valid=True,
                            processing_ms=2,read_mono_s=monotonic()),box,box,(1000,1000),None)
+        self.o.tick()
         self.loop.cycle(monotonic())
 
-    def test_delay_before_walk_then_confirm_two_new_frames(self):
+    def test_prestart_left_box_cannot_command_a_turn_on_its_own(self):
+        box = (100, 300, 300, 700)
+        self.o.accept(dict(frame=10, target_id=1, valid=True, processing_ms=1,
+                           read_mono_s=monotonic()), box, box, (1000, 1000), None)
+        self.o.tick()
+        self.s.change('start', 'default')
+        for _ in range(4):
+            self.status()
+            self.o.tick()
+            self.loop.cycle(monotonic())
+        self.send.assert_not_called()
+        self.tick(11)
+        self.send.assert_called_once_with('mode', {'mode': 'walk'})
+        self.tick(12)
+        self.assertGreater(self.send.call_args.args[1]['vx'], 0.)
+        self.assertEqual(self.send.call_args.args[1]['vtheta'], 0.)
+
+    def test_delay_before_walk_then_resume_on_kf(self):
         self.s.change('start','default')
-        self.tick(1)
         self.tick(2,.25331)
         self.assertEqual(self.s.snapshot()['state'],'WAIT_STATUS')
-        self.tick(3)
         self.send.assert_not_called()
         self.tick(4)
         self.send.assert_called_once_with('mode',{'mode':'walk'})
@@ -84,7 +100,7 @@ class Prewalk(unittest.TestCase):
         self.assertTrue(self.s.snapshot()['running'])
         self.assertEqual(self.s.snapshot()['state'],'WAIT_STATUS')
         self.tick(7)
-        self.assertEqual(self.send.call_args.args,('command',motion.ZERO))
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
         self.tick(8)
         self.assertGreater(self.send.call_args.args[1]['vx'],0.)
 
@@ -95,8 +111,6 @@ class Prewalk(unittest.TestCase):
         self.assertTrue(self.s.snapshot()['running'])
         self.send.assert_not_called()
         self.tick(40)
-        self.send.assert_not_called()
-        self.tick(41)
         self.send.assert_called_once_with('mode',{'mode':'walk'})
 
     def walk(self):
@@ -118,7 +132,7 @@ class Prewalk(unittest.TestCase):
         self.assertIn('速度请求超时',self.s.snapshot()['reason'])
         self.send.side_effect=self.board.request
         self.tick(5)
-        self.assertEqual(self.send.call_args.args,('command',motion.ZERO))
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
         self.tick(6)
         self.assertGreater(self.send.call_args.args[1]['vx'],0.)
         self.assertEqual(sum(c.args[0]=='mode' for c in self.send.call_args_list),1)
@@ -133,7 +147,7 @@ class Prewalk(unittest.TestCase):
         self.assertEqual(self.board.command,last)
         self.send.side_effect=self.board.request
         self.tick(5)
-        self.assertEqual(self.send.call_args.args,('command',motion.ZERO))
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
         self.tick(6)
         self.assertGreater(self.send.call_args.args[1]['vx'],0.)
 
@@ -149,7 +163,7 @@ class Prewalk(unittest.TestCase):
         self.assertEqual(self.send.call_args.args,('command',dict(motion.ZERO, follow_id='own')))
         self.assertTrue(self.s.snapshot()['running'])
         self.tick(4)
-        self.assertEqual(self.send.call_args.args[1]['vx'],0.)
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
         self.tick(5)
         self.assertGreater(self.send.call_args.args[1]['vx'],0.)
         self.status(velocity_owner='external')
@@ -158,7 +172,6 @@ class Prewalk(unittest.TestCase):
 
     def test_unconfirmed_walk_uses_status_without_repeating_mode(self):
         self.s.change('start','default')
-        self.tick(1)
         def delayed(endpoint,body):
             self.board.request(endpoint,body)
             raise TimeoutError('response lost')
@@ -168,25 +181,26 @@ class Prewalk(unittest.TestCase):
         box=(400,300,600,700)
         self.o.accept(dict(frame=2,state='tracking',target_id=1,valid=True,
                            processing_ms=2,read_mono_s=monotonic()),box,box,(1000,1000),None)
+        self.o.tick()
         self.loop.cycle(monotonic())
         self.assertEqual(self.s.snapshot()['state'],'WAIT_STATUS')
         self.assertTrue(self.loop.entering)
         self.send.side_effect=lambda path,cmd:self.board.request(path,{k:cmd[k] for k in motion.ZERO})
         self.tick(3)
-        self.assertEqual(self.send.call_args.args[1]['vx'],0.)
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
         self.tick(4)
         self.assertGreater(self.send.call_args.args[1]['vx'],0.)
         self.assertEqual(sum(c.args[0]=='mode' for c in self.send.call_args_list),1)
 
-    def test_missed_control_tick_discards_old_target(self):
+    def test_missed_control_tick_pauses_then_resumes_on_kf(self):
         self.walk()
         self.loop.last_tick=monotonic()-.4
         self.tick(4)
         self.assertEqual(self.s.snapshot()['state'],'WAIT_STATUS')
         self.tick(4)
-        self.assertEqual(self.send.call_args.args,('command',motion.ZERO))
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
         self.tick(5)
-        self.assertEqual(self.send.call_args.args,('command',motion.ZERO))
+        self.assertGreater(self.send.call_args.args[1]['vx'],0.)
         self.tick(6)
         self.assertGreater(self.send.call_args.args[1]['vx'],0.)
 
@@ -204,10 +218,37 @@ class Prewalk(unittest.TestCase):
         self.assertFalse(self.s.status_error)
         self.assertTrue(self.s.snapshot()['running'])
 
+    def test_distance_curve_uses_kf_height_and_actual_gait_limits(self):
+        for gait in self.board.profiles.values():
+            if gait.unavailable:
+                continue
+            for error in (0., .21, -.21):
+                with self.subTest(gait=gait.name, error=error):
+                    def desired(height):
+                        target = motion.TargetState(True, error=error, raw_height=.75, predicted_height=height)
+                        return motion.FollowController().step(target, 0., gait).desired.vx
+
+                    alignment = 1. if error == 0. else .5
+                    for height in (.567, .57, .58, .599):
+                        original = gait.follow_speed.forward((.60-height)/.10 * alignment)
+                        self.assertAlmostEqual(desired(height), min(original, gait.limits[0][1]))
+                    near, far = desired(.567), desired(.428)
+                    expected = min(gait.follow_speed.forward(alignment) + .04*alignment, gait.limits[0][1])
+                    self.assertAlmostEqual(far, expected)
+                    self.assertGreater(far, near)
+                    top = desired(.35)
+                    self.assertGreaterEqual(top, far)
+                    self.assertLessEqual(top, gait.limits[0][1] + 1e-9)
+                    self.assertAlmostEqual(desired(.15), top)
+                    self.assertAlmostEqual(desired(.389), (top+far)/2)
+                    for t in (.1, .25, .5, .75, .9):
+                        self.assertAlmostEqual(desired(.567 - .139*t), near + (far-near)*t)
+                    self.assertEqual(desired(.60), 0.)
+
     def test_follow_profiles_ramp_then_brake(self):
-        for name,cruise,maximum in [('default',.054,.24),('walk',.054,.24),
-              ('decoupled_loco',.09,.24),('posture_loco',.24,.30),('posture_loco_deep',.24,.30),
-              ('teleop_loco_gripper',.30,.42),('teleop_pose_gripper',.36,.48)]:
+        for name,cruise,maximum in [('default',.054,.40),('walk',.054,.40),
+              ('decoupled_loco',.09,.40),('posture_loco',.24,.36),('posture_loco_deep',.24,.36),
+              ('teleop_loco_gripper',.30,.45),('teleop_pose_gripper',.36,.55)]:
             with self.subTest(name=name):
                 gait=motion.select(self.board.profiles,name)
                 ctrl=motion.FollowController()
@@ -217,34 +258,29 @@ class Prewalk(unittest.TestCase):
                 self.assertLess(profile.forward(.01),cruise)
                 prev=0.
                 self.assertAlmostEqual(gait.describe()['follow_max_vx'],maximum)
-                for n in range(1,32):
-                    target=motion.TargetState(True,frame=n,raw_height=.39,predicted_height=.4)
+                for n in range(1,42):
+                    target=motion.TargetState(True,frame=n,raw_height=.39,predicted_height=.35)
                     d=ctrl.step(target,n*.05,gait)
-                    self.assertLessEqual(abs(d.limited.vx-prev),profile.accel*.05+1e-8)
+                    self.assertLessEqual(abs(d.limited.vx-prev),profile.start_accel*.05+1e-8)
                     prev=d.limited.vx
                 self.assertAlmostEqual(prev,maximum)
                 self.assertAlmostEqual(gait.normalize(d.limited)['vx']*gait.limits[0][1],maximum,places=5)
-                for target in [motion.TargetState(True,32,error=.5,raw_height=.35),
-                               motion.TargetState(True,33,raw_height=.61),
-                               motion.TargetState(False,34)]:
-                    self.assertEqual(ctrl.step(target,2.,gait).limited.vx,0.)
+                for target in [motion.TargetState(True,42,error=.5,predicted_height=.35),
+                               motion.TargetState(True,43,predicted_height=.61),
+                               motion.TargetState(False,44)]:
+                    self.assertEqual(ctrl.step(target,2.2,gait).limited.vx,0.)
 
-    def test_delayed_image_never_drives_from_stale_data(self):
+    def test_kf_survives_camera_gaps_until_loss(self):
         ctrl=motion.FollowController()
         gait=motion.select(self.board.profiles,'teleop_pose_gripper')
         def step(n,good=True,gap=326):
-            t=motion.TargetState(good,n,raw_height=.4,state='predicted' if good else 'expired',gap_ms=gap)
+            t=motion.TargetState(good,n,predicted_height=.4,state='predicted' if good else 'lost',gap_ms=gap)
             return ctrl.step(t,.05*n,gait).limited.vx
-        self.assertEqual(step(1),0.)
+        self.assertGreater(step(1),0.)
         self.assertGreater(step(2),0.)
         self.assertEqual(step(2,False),0.)
-        self.assertEqual(step(2),0.)
-        self.assertAlmostEqual(step(3),.025)
-        self.assertEqual(step(3,False),0.)
-        self.assertEqual(step(4,gap=1200),0.)
-        self.assertGreater(step(5),0.)
-        self.assertEqual(step(5,False),0.)
-        self.assertEqual(step(9),0.)
+        self.assertGreater(step(3,gap=12000),0.)
+        self.assertGreater(step(4,gap=0),0.)
 
     def test_actual_controller_inputs(self):
         self.s.change('start','default')
@@ -288,7 +324,6 @@ class Prewalk(unittest.TestCase):
     def test_no_mode_write_when_preselected_limits_change(self):
         self.s.change('select', 'teleop_pose_gripper')
         self.s.change('start', 'teleop_pose_gripper')
-        self.tick(10)
         self.board.policies[-1]['command_limits']['vx'][1] = .32
         self.board.profiles = registry(self.board.policies)
         self.tick(11)

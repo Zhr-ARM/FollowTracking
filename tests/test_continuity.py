@@ -55,7 +55,7 @@ class FollowLoop(unittest.TestCase):
             return {}
 
         def current(control):
-            if blocked == 'vision' and 10 <= step < 90:
+            if not step or blocked == 'vision' and 10 <= step < 90:
                 return dict(valid=False, state='lost')
             return dict(valid=True, frame=step, age_ms=40, size=(1000, 1000),
                         raw_box=(100, 200, 420, 627), pred_height_ratio=.427, pred_ex_left=.48)
@@ -70,16 +70,20 @@ class FollowLoop(unittest.TestCase):
                     s = status(mode=modes[-1] if modes else 'neutral',
                                input_fresh=bool(cmds), requested_velocity=cmds.get(step-1),
                                walk_ready=not (blocked == 'gait' and 10 <= step < 90))
-                    monitor.latest = now, s, registry([])
+                    # This GET started before any mode POST on the same tick.
+                    monitor.latest = now-.001, s, registry([])
                 loop.tick(now)
+                if step == 1:
+                    self.assertEqual(modes, [])  # first off-center frame
+                if step == 2:
+                    self.assertEqual(modes, ['walk'])
 
         self.assertEqual(modes, ['walk'])
-        self.assertEqual(list(cmds), list(range(2, 135)))
+        self.assertEqual(list(cmds), list(range(4, 135)))
         self.assertGreater(cmds[9]['vtheta'], 0)
         for step in range(10, 90):
             self.assertEqual(cmds[step], motion.ZERO)
-        if blocked == 'vision':
-            self.assertEqual(cmds[90], motion.ZERO)  # reacquire on a second frame
+        self.assertGreater(cmds[90]['vtheta'], 0)
         self.assertGreater(cmds[91]['vtheta'], 0)
         self.assertGreater(cmds[134]['vtheta'], 0)
 
@@ -103,22 +107,22 @@ class Publishing(unittest.TestCase):
             b = kf.update((200+i,300,300,600),t,(1600,1200))
             v = [a[:2] for a in kf.axes] if kf.samples >= 2 else None
             obs = dict(state='tracking',valid=True,frame=i,target_id=1,processing_ms=80,
-                       read_mono_s=t)
+                       read_mono_s=t,received_at=t)
             out.accept(obs,b,b,(1200,1600),v)
+            out.tick()
             self.assertTrue(follow.estimate(out.sample,t+.41,.5)['valid'])
         self.assertEqual(kf.samples,10)
-        for age, source in [(.55,'held'),(follow.BOX_TIMEOUT+.01,'none')]:
-            d=follow.estimate(out.sample,t+age,.5)
-            self.assertFalse(d['valid'])
-            self.assertEqual(follow.display_box(d,out.anchor,t+age,.5)[1],source)
+        self.assertTrue(follow.estimate(out.sample, t+1.999, .5)['valid'])
+        self.assertEqual(follow.estimate(out.sample, t+2., .5)['state'], 'lost')
 
     def test_edge_and_small_box_after_long_gap(self):
         out = self.output(io.StringIO())
         b = (0, 920, 60, 1000)
         obs = dict(state='tracking', valid=True, frame=1, target_id=1,
-                   processing_ms=20, read_mono_s=100, verify_age_ms=90000)
+                   processing_ms=20, read_mono_s=100, received_at=100, verify_age_ms=90000)
         for v in (None, [(30, -500), (960, 0), (60, 0), (80, 0)]):
             out.accept(obs, b, b, (1000, 1000), v)
+            out.tick()
             d = follow.estimate(out.sample, 100.1, .5)
             self.assertEqual(d['pred_box'], list(b))
             self.assertGreater(command(d)['vtheta'], 0)
@@ -129,10 +133,11 @@ class Publishing(unittest.TestCase):
         out = self.output(io.StringIO())
         b = (300, 300, 700, 700)
         obs = dict(state='tracking', valid=True, frame=2, target_id=1,
-                   processing_ms=40, read_mono_s=10)
+                   processing_ms=40, read_mono_s=10, received_at=10)
         out.accept(obs, b, b, (1000, 1000), [(500, 20), (500, 0), (400, 0), (400, 0)])
+        out.tick()
         d = follow.estimate(out.sample, 10.3, .1)
-        self.assertEqual(d['pred_box'], list(b))
+        self.assertGreater(d['pred_cx'], 500)
         self.assertGreater(command(d)['vx'], 0)
 
     def test_stalled_terminal(self):

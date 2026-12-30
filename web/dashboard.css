@@ -27,6 +27,11 @@ button:disabled{opacity:.47}
 button:not(:disabled):hover,select:not(:disabled):hover,button[aria-pressed=true]{border-color:var(--blue);color:var(--blue)}
 button[aria-pressed=true]{background:#17314e}
 #banner{justify-content:space-between;border-left:4px solid var(--status,var(--blue));padding-block:14px}
+#tracking{display:flex;gap:3px;border:1px solid var(--line);padding:3px;border-radius:9px;background:var(--bg)}
+#tracking button{padding:6px 14px;background:transparent;border-color:transparent;color:var(--dim)}
+#tracking button[aria-pressed=true]{background:#17314e;color:var(--blue);border-color:#406994;opacity:1}
+#tracking button:not(:disabled):hover{color:var(--text)}
+#tracking-hint{margin-top:3px}
 #phase{font-size:20px;font-weight:650;color:var(--status,var(--blue))}
 #reason{color:#c1d2e1;margin-top:3px;overflow-wrap:anywhere}
 #start{background:var(--mint);color:#08261d;border-color:var(--mint);font-weight:600}
@@ -83,6 +88,7 @@ footer{text-align:center;padding:2px 0 14px}
   main{padding:10px;gap:10px}.panel{padding:12px}.links{order:3;width:100%;margin:0}
   .badge{margin-left:auto}nav{gap:8px}h1{font-size:16px}.wordmark{font-size:15px}
   .metrics{grid-template-columns:repeat(2,1fr)}.metrics div+div{padding:0;border:0}
+  #tracking{width:100%}
   .viewport{min-height:235px}.actions{width:100%}.actions button{flex:1;padding-inline:4px}
   table{font-size:12px}td small{display:block;padding:0}#phase{font-size:18px}
   li{gap:6px;font-size:12px;flex-wrap:wrap}.stats{column-gap:12px}.legend{gap:10px}

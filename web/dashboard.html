@@ -195,8 +195,13 @@
   </section>
   <section id="banner" class="panel">
     <div><span id="phase">等待数据</span> <span id="elapsed"></span>
-      <div id="reason" aria-live="polite">等待跟随程序</div></div>
+      <div id="reason" aria-live="polite">等待跟随程序</div>
+      <p class="small" id="tracking-hint" hidden></p></div>
     <div class="actions">
+      <div id="tracking" role="group" aria-label="追踪模式" hidden>
+        <button data-tracking="wave" aria-pressed="false" disabled>招手追踪</button>
+        <button data-tracking="largest" aria-pressed="false" disabled>追踪</button>
+      </div>
       <button id="start" disabled>启动跟随</button>
       <button id="stop" disabled>停止跟随</button>
     </div>

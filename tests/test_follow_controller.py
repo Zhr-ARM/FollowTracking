@@ -16,16 +16,16 @@ from src.timing import CONTROL_PERIOD
 class Perception(unittest.TestCase):
     def test_validated_target_and_expiry(self):
         box = (0, 20, 400, 420)
-        obs = dict(state='tracking', valid=True, frame=55, read_mono_s=10, processing_ms=5, target_id=1)
+        obs = dict(state='tracking', valid=True, frame=55, read_mono_s=10, received_at=10, source="track", processing_ms=5, target_id=1)
         sample = obs, box, box, (1000, 1000), None, 0
         d = estimate(sample, 10.08, .5)
         t = TargetState.read(d)
         self.assertAlmostEqual(t.height, .4)
         self.assertAlmostEqual(t.error, .6)
-        self.assertFalse(TargetState.read(estimate(sample, 10.5, .5)).valid)
-        self.assertFalse(TargetState.read(estimate(sample, 9., .5)).valid)
-        for bad in (dict(age_ms=-1), dict(vx_px_s=float('nan')), dict(raw_box=(1, 1, 4, 1)),
-                    dict(size=(0, 0)), dict(pred_ex_left=1.5), dict(age_ms=501), dict(raw_box=None)):
+        self.assertTrue(TargetState.read(estimate(sample, 11.999, .5)).valid)
+        self.assertFalse(TargetState.read(estimate(sample, 12., .5)).valid)
+        self.assertTrue(TargetState.read(dict(d, age_ms=90000, raw_box=None)).valid)
+        for bad in (dict(vx_px_s=float('nan')), dict(size=(0, 0)), dict(pred_ex_left=1.5)):
             self.assertFalse(TargetState.read(dict(d, **bad)).valid, bad)
 
 
@@ -40,23 +40,18 @@ class Controller(unittest.TestCase):
         self.now += CONTROL_PERIOD
         return self.ctrl.step(replace(self.target, **changes), self.now, self.gait)
 
-    def test_confirm_distinct_frames_and_loss(self):
+    def test_first_kf_and_repeated_frames(self):
         for _ in range(4):
-            self.assertEqual(self.tick().state, 'WAIT_TARGET')
-        self.assertGreater(self.tick(frame=2).limited.vx, 0)
+            self.assertGreater(self.tick().limited.vx, 0)
         d = self.tick(valid=False)
         self.assertEqual((d.state, d.limited), ('LOST', Velocity()))
-        self.assertEqual(self.tick(frame=9).state, 'LOST')
-        self.assertEqual(self.tick(frame=10).state, 'FOLLOWING')
+        self.assertEqual(self.tick(frame=9).state, 'FOLLOWING')
 
-    def test_reacquisition_rejects_reordered_and_pre_loss_frames(self):
+    def test_reacquisition_accepts_delayed_detection(self):
         self.tick(frame=41)
         self.assertGreater(self.tick(frame=42).limited.vx, 0)
         self.assertEqual(self.tick(frame=43, valid=False).limited, Velocity())
-        for n in (41, 42, 43, 44, 44):
-            self.assertEqual(self.tick(frame=n).limited, Velocity())
-        self.assertAlmostEqual(self.tick(frame=45).limited.vx, ACCEL*CONTROL_PERIOD)
-        self.assertEqual(self.tick(frame=42).state, 'LOST')
+        self.assertAlmostEqual(self.tick(frame=32, age_ms=12000).limited.vx, ACCEL*CONTROL_PERIOD)
 
     def test_turn_reversal_has_zero_crossing(self):
         self.tick(frame=1)
@@ -67,8 +62,7 @@ class Controller(unittest.TestCase):
                             for a,b in zip(speeds,speeds[1:])))
 
     def test_blending_and_slew(self):
-        self.tick()
-        v = Velocity()
+        v = self.tick().limited
         for frame in range(2, 35):
             d = self.tick(frame=frame, error=.20 if frame < 15 else -.20)
             self.assertGreater(d.limited.vx, 0)
@@ -78,14 +72,51 @@ class Controller(unittest.TestCase):
             self.assertLessEqual(abs(d.limited.vtheta-v.vtheta), YAW_ACCEL*CONTROL_PERIOD+1e-9)
             self.assertGreater(d.desired.vtheta if frame < 15 else -d.desired.vtheta, 0.)
             v = d.limited
-        self.assertEqual(self.tick(frame=36, raw_height=.80, error=.7).limited, Velocity())
+        self.assertEqual(self.tick(frame=36, predicted_height=.80, error=.7).limited, Velocity())
 
-    def test_hold_uses_larger_height_and_hysteresis(self):
+    def test_hold_uses_kf_height_and_hysteresis(self):
         self.tick()
-        self.assertEqual(self.tick(frame=2, raw_height=.65, predicted_height=.57).state, 'HOLDING')
-        self.assertEqual(self.tick(frame=3, raw_height=.58).state, 'HOLDING')
-        self.assertEqual(self.tick(frame=4, raw_height=.55).state, 'FOLLOWING')
+        self.assertEqual(self.tick(frame=2, raw_height=.65, predicted_height=.57).state, 'FOLLOWING')
+        self.assertEqual(self.tick(frame=3, predicted_height=.63).state, 'HOLDING')
+        self.assertEqual(self.tick(frame=4, predicted_height=.58).state, 'HOLDING')
+        self.assertEqual(self.tick(frame=4, predicted_height=.5799).state, 'FOLLOWING')
         self.assertEqual(self.tick(frame=5, predicted_height=.81).state, 'HOLDING')
+
+    def test_startup_turn_waits_for_another_image_on_the_same_side(self):
+        for sign in (-1, 1):
+            self.ctrl.reset()
+            for frame in (10, 10, 9, 10):
+                d = self.tick(frame=frame, error=.5*sign)
+                self.assertEqual(d.limited, Velocity())
+            d = self.tick(frame=11, error=.5*sign)
+            self.assertEqual(d.state, 'ALIGNING')
+            self.assertAlmostEqual(d.desired.vtheta, .27*sign)
+            self.assertGreater(d.limited.vtheta*sign, 0.)
+
+    def test_startup_outlier_does_not_latch_turn_or_alignment(self):
+        self.tick(frame=10, error=.6)
+        d = self.tick(frame=11, error=.08)
+        self.assertGreater(d.limited.vx, 0.)
+        self.assertEqual(d.limited.vtheta, 0.)
+        self.ctrl.reset()
+        self.assertEqual(self.tick(frame=12, error=.2).limited.vtheta, 0.)
+        self.assertEqual(self.tick(frame=13, error=-.2).limited.vtheta, 0.)
+        self.assertAlmostEqual(self.tick(frame=14, error=-.2).desired.vtheta, -.1512)
+        self.assertEqual(self.tick(frame=15, valid=False).limited, Velocity())
+
+    def test_startup_accel_only_until_first_speed_is_reached(self):
+        d = self.tick(predicted_height=.35)
+        self.assertAlmostEqual(d.limited.vx, .25*CONTROL_PERIOD)
+        for _ in range(31):
+            d = self.tick(predicted_height=.35)
+        self.assertAlmostEqual(d.limited.vx, .40)
+        d = self.tick(predicted_height=.428)
+        self.assertAlmostEqual(d.limited.vx, .39)
+        for _ in range(12):
+            d = self.tick(predicted_height=.428)
+        self.assertAlmostEqual(self.tick(predicted_height=.35).limited.vx, .29)
+        self.assertEqual(self.tick(predicted_height=.60).limited, Velocity())
+        self.assertAlmostEqual(self.tick(predicted_height=.579).limited.vx, .25*CONTROL_PERIOD)
 
     def test_alignment_and_sign_configuration(self):
         self.tick()
@@ -108,7 +139,7 @@ class Controller(unittest.TestCase):
                     box = (cx-80, 300, cx+80, 700)
                     for frame in (1, 2, 3):
                         now = frame * CONTROL_PERIOD
-                        obs = dict(state='tracking', valid=True, frame=frame, read_mono_s=now,
+                        obs = dict(state='tracking', valid=True, frame=frame, read_mono_s=now, received_at=now, source="track",
                                    processing_ms=1, target_id=1)
                         packet = estimate((obs, box, box, (1000, 1000), None, 0), now, .5)
                         decision = ctrl.step(TargetState.read(packet), now, gait)

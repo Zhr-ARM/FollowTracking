@@ -29,14 +29,19 @@ class FollowSpeed:
     maximum: float
     accel: float
 
+    @property
+    def start_accel(self):
+        return min(.60, 1.25 * self.accel)
+
     def forward(self, demand):
         if demand <= .30:
             return self.cruise * max(0., demand) / .30
         return self.cruise + (self.maximum - self.cruise) * (min(1., demand) - .30) / .70
 
 
-# Follow targets only. Keep the existing acceleration ramp and the policy's
-# SI-to-command conversion independent of these forward speed settings.
+# Follow targets only. The policy's SI-to-command conversion is independent.
+FAST_BOOST = .04  # m/s at the 42.8% reference
+FAR_EXTRA = .12  # additional m/s for a distant, centered target
 DEFAULT_SPEED = FollowSpeed(.054, .240, .20)
 FOLLOW_SPEEDS = {
     'decoupled_loco': FollowSpeed(.090, .240, .25),
@@ -61,6 +66,13 @@ class Gait:
     def follow_speed(self):
         return FOLLOW_SPEEDS.get(self.name, DEFAULT_SPEED)
 
+    def fast_forward(self, alignment):
+        return min(self.follow_speed.forward(alignment) + FAST_BOOST * alignment, self.limits[0][1])
+
+    def far_forward(self, alignment):
+        extra = min(FAR_EXTRA, self.limits[0][1] - self.fast_forward(1.))
+        return self.fast_forward(alignment) + extra * alignment
+
     @property
     def pure_turn_deadzone(self):
         if self.name in ('teleop_loco_gripper', 'teleop_pose_gripper'):
@@ -73,7 +85,7 @@ class Gait:
     def describe(self):
         return dict(name=self.name, limits=dict(zip(AXES, self.limits)), unavailable=self.unavailable,
                     pure_turn_deadzone=self.pure_turn_deadzone,
-                    follow_max_vx=None if self.unavailable else min(self.follow_speed.maximum, self.limits[0][1]))
+                    follow_max_vx=None if self.unavailable else self.far_forward(1.))
 
     def normalize(self, velocity):
         if self.unavailable:

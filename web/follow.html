@@ -82,7 +82,7 @@ input[type=range]{accent-color:#68daba;width:100%}#heightLine{margin-top:12px}
 <div class="fine">居中时框高低于 60% 向前，达到 60% 停下。框高达到 78% 禁止移动。这里演示当前指令，连续响应见闭环仿真。</div>
 </article>
 </section>
-<footer><span>终端跳帧 <strong id="skips">—</strong></span><span>终端写出 <strong id="written">—</strong></span><span>输出序号 <strong id="seq">—</strong></span><span>间隔 P95 <strong id="p95">—</strong></span><span>有效预测 <strong id="kf">—</strong></span><span>观测帧号 <strong id="num">—</strong></span><span>帧间隔 <strong id="gap">—</strong></span><span>观测已过 <strong id="age">—</strong></span><span>外推上限 <strong id="limit">—</strong></span><a href="/classic">原双画面</a></footer>
+<footer><span>终端跳帧 <strong id="skips">—</strong></span><span>终端写出 <strong id="written">—</strong></span><span>输出序号 <strong id="seq">—</strong></span><span>间隔 P95 <strong id="p95">—</strong></span><span>有效预测 <strong id="kf">—</strong></span><span>观测帧号 <strong id="num">—</strong></span><span>观测间隔 <strong id="gap">—</strong></span><span>观测已过 <strong id="age">—</strong></span><span>外推上限 <strong id="limit">—</strong></span><a href="/classic">原双画面</a></footer>
 </main><script>
 'use strict';
 const $=id=>document.getElementById(id);
@@ -92,7 +92,7 @@ const layer=$('kalman'),ctx=layer.getContext('2d');
 let seen=0,connected=false,epoch=0,dim='';
 const sources={yolo:{},live:{}};
 
-const hint={waiting:'等待目标',lost:'目标丢失',expired:'观测超时',tracking:'已锁定',predicted:'预测中',coasting:'KF 短时接续'};
+const hint={waiting:'等待目标',lost:'目标丢失',tracking:'已锁定',predicted:'预测中',coasting:'KF 预测'};
 function sizeFor(c,w,h){
  const scale=960/Math.max(w,h),x=Math.round(w*scale),y=Math.round(h*scale);
  if(c.width!==x||c.height!==y){c.width=x;c.height=y}
@@ -218,7 +218,7 @@ function receive(s){
   line(ctx,s.pred_box,[layer.width/s.size[0],layer.height/s.size[1]],s.valid?'#50f3a0':'#f4c575');
   ctx.setLineDash([]);
  }
- const source={coast:'仅预览 · 外推',held:'仅预览 · 保持',observed:'观测框',edge:'仅预览 · 边界','kf-bridge':'有效预测'}[s.box_source];
+ const source=s.valid?(s.measurement==='yolo'?'YOLO → KF':'Track → KF'):'';
  const label=source?source+' · '+ms(s.box_age_ms)+' · '+(hint[s.state]||s.state):(hint[s.state]||s.state);
  put('state',demo?(s.valid?'模拟目标':'模拟丢失'):label);
  $('state').style.color=!s.valid&&source?'#f4c575':'';

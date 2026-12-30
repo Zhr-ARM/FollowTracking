@@ -52,11 +52,49 @@ class Session(unittest.TestCase):
             self.s.change('start', 'walk')
         self.assertEqual(self.s.snapshot()['state'], 'FAULT')
 
+    def test_switch_discards_old_kf_and_blocks_start_until_applied(self):
+        args = self.out.args
+        args.demo, args.web_standby = False, True
+        out = follow.PredictionOutput(args)
+        session = out.session
+        session.observe(status(), monotonic(), monotonic(), registry([]))
+        self.assertEqual(session.snapshot()['tracking'], 'wave')
+        b = (10, 20, 50, 60)
+        obs = dict(valid=True, target_id=1, read_mono_s=monotonic(), frame=4, processing_ms=1)
+        out.accept(obs, b, None, (100, 100), None)
+        self.assertTrue(out.tick()[1]['valid'])
+        out.accept(obs, b, None, (100, 100), None)
+        session.change('tracking', 'largest')
+        with self.assertRaises(ValueError):
+            session.change('start', 'default')
+        self.assertEqual(out.switch_tracking(), 'largest')
+        self.assertEqual(out.tick()[1]['state'], 'waiting')
+        self.assertEqual(out.kf.samples, 0)
+        self.assertEqual(session.snapshot()['tracking'], 'largest')
+        self.assertFalse(session.requested)
+        session.change('start', 'default')
+        with self.assertRaises(ValueError):
+            session.change('tracking', 'wave')
+        session.stopped()
+        session.change('tracking', 'wave')
+        self.assertEqual(out.switch_tracking(), 'wave')
+
     def test_ramp_is_default_only(self):
         for name in ('walk', None):
             s = status(mode='walk', active_velocity_policy=name, run=dict(ramped_command=[1,2,3]))
             self.s.observe(s, 0., 0., registry([]))
             self.assertEqual(self.s.snapshot()['board']['ramped'], None if name else [1,2,3])
+
+    def test_web_only_voltage_blocks_among_advisories(self):
+        st = status(servo_errors=[dict(id=42, recent=['encoder'])], servo_max_temp_c=66,
+                    gyro_drift_warning=dict(drifting=True))
+        for voltage, ready in [(7.3, True), (7.2, False), (7.1, False), (7.9, True)]:
+            st['battery_min_v'] = voltage
+            self.s.observe(st, monotonic(), monotonic(), registry([]), motion.start_blocker(st))
+            snapshot = self.s.snapshot()
+            self.assertEqual(snapshot['can_start'], ready)
+            self.assertEqual(len(snapshot['board']['warnings']), 3)
+            self.assertEqual('电压过低' in snapshot['start_blocker'], not ready)
 
     def test_preview_cannot_write(self):
         view = FollowSession(SimpleNamespace())
@@ -164,15 +202,16 @@ class Writer(unittest.TestCase):
                    read_mono_s=monotonic(),processing_ms=1)
         box = (400, 300, 600, 700)
         self.out.accept(obs, box, box, (1000,1000), None)
+        self.out.tick()
 
-    def tick(self, **extra):
-        self.target()
+    def tick(self, *, measurement=True, **extra):
+        if measurement:
+            self.target()
         st = dict(self.request('status'), **extra)
         self.monitor.latest = monotonic(), st, registry(st['policies'])
         self.loop.tick(monotonic())
 
     def walk(self):
-        self.tick()
         self.tick()
         self.assertEqual(self.posts, [('mode', {'mode':'walk','policy':'decoupled_loco'})])
         self.tick()
@@ -229,7 +268,7 @@ class Writer(unittest.TestCase):
             while not waiting.is_set() and monotonic()<deadline:
                 self.target()
                 sleep(.01)
-            self.assertTrue(waiting.is_set())
+            self.assertTrue(waiting.is_set(), messages)
             n = len(self.posts)
             self.target()
             sleep(.105)
@@ -289,24 +328,35 @@ class Writer(unittest.TestCase):
             self.loop.tick(monotonic())
         self.assertEqual(len(self.posts), 2)
 
+    def test_advisories_during_start_and_walk(self):
+        notes = dict(servo_errors=[dict(id=43, recent=['encoder'])], feedback_degraded=True,
+                     gyro_drift_warning=dict(drifting=True), servo_max_temp_c=66)
+        self.tick(**notes)
+        self.tick(**notes)
+        self.assertEqual(self.posts[-1][0], 'command')
+        self.assertGreater(self.posts[-1][1]['vx'], 0.)
+        with self.assertRaisesRegex(RuntimeError, '电压过低'):
+            self.tick(**notes, battery_min_v=7.2)
+        self.assertEqual(len(self.posts), 2)
+
     def test_bad_imu_disables_motion(self):
         self.walk()
         with self.assertRaisesRegex(RuntimeError, 'IMU'):
             self.tick(imu_sample_fresh=False)
         self.assertEqual(len(self.posts), 2)
 
-    def test_expiry_between_sample_and_send(self):
+    def test_no_image_age_gate_between_sample_and_send(self):
         self.walk()
-        sample = dict(valid=True, frame=6, age_ms=490, size=(1000, 1000), raw_box=(0,0,100,400),
+        sample = dict(valid=True, frame=6, age_ms=9000, size=(1000, 1000), raw_box=(0,0,100,400),
                       pred_height_ratio=.40, pred_ex_left=.19)
         now = monotonic()
         with patch.object(self.out, 'current', return_value=sample), patch.object(motion, 'monotonic', return_value=now+.015):
             self.loop.tick(now)
-        self.assertEqual(self.posts[-1], ('command', motion.ZERO))
-        self.assertEqual(self.s.snapshot()['state'], 'LOST')
+        self.assertGreater(self.posts[-1][1]['vx'], 0)
+        self.assertEqual(self.s.snapshot()['state'], 'FOLLOWING')
 
     def test_stop_before_walk_then_restart_after_idle(self):
-        self.tick()
+        self.tick(measurement=False)
         self.assertEqual(self.s.snapshot()['state'], 'WAIT_TARGET')
         self.s.change('stop')
         self.loop.tick(monotonic())
@@ -317,7 +367,7 @@ class Writer(unittest.TestCase):
         later = monotonic()+10.
         with patch.object(motion, 'monotonic', return_value=later), \
                 patch(__name__+'.monotonic', return_value=later), patch.object(follow, 'clock', return_value=later):
-            self.tick()
+            self.tick(measurement=False)
         self.assertEqual(self.s.snapshot()['state'], 'WAIT_TARGET')
         self.assertEqual(self.posts, [])
 

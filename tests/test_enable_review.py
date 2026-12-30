@@ -77,7 +77,7 @@ class EnableReview(TestCase):
                        dict(fault='Emergency stop'), dict(fault='Safety fault: mcu_fault'),
                        dict(fault='Calibration heartbeat expired (other)'),
                        dict(imu_sample_fresh=False), dict(feedback_degraded=True),
-                       dict(battery_min_v=6.5), dict(servo_max_temp_c=72),
+                       dict(battery_min_v=6.5), dict(battery_low_warn_v=None),
                        dict(input_fresh=True),dict(service_pending={'id':7})):
             with self.subTest(change=change):
                 self.link.status.return_value = dict(self.board, **change)
@@ -113,7 +113,7 @@ class EnableReview(TestCase):
         self.board.update(battery_min_v=6.9, projected_gravity=[.9, .5, 0.], policies=[None])
         view = self.read()
         self.assertNotIn('机身未直立', view['neutral_reason'])
-        self.assertIn('电压异常', view['neutral_reason'])
+        self.assertIn('电压过低', view['neutral_reason'])
         self.assertFalse(view['can_neutral'] or view['can_start'])
         self.board.update(battery_min_v=7.8, projected_gravity=[0., 0., -1.])
         self.assertTrue(self.read()['can_neutral'])
@@ -243,12 +243,21 @@ class EnableReview(TestCase):
         self.assertTrue(self.read()['can_neutral'])
         self.link.power.assert_called_once_with('neutral')
 
+    def test_advisories_show_without_vetoing_neutral(self):
+        self.board.update(servo_errors=[dict(id=43, recent=['encoder'])], servo_max_temp_c=66,
+                          gyro_drift_warning=dict(drifting=True))
+        view = self.read()
+        self.assertTrue(view['can_neutral'])
+        self.assertEqual(len(view['board']['warnings']), 3)
+        self.c.command('neutral', self.link.ip)
+        self.link.power.assert_called_once_with('neutral')
+
     def test_recheck_at_command_time(self):
         for changes in (dict(input_fresh=True), dict(input_fresh=None), dict(imu_sample_fresh=False),
                         dict(hardware_ready=False),
                         dict(health_blockers=['mcu_fault']), dict(fault='Emergency stop'),
-                        dict(active_velocity_policy='walk'), dict(servo_errors=[dict(id=4, recent=[2])]),
-                        dict(battery_min_v=6), dict(servo_max_temp_c=77), dict(enabled=True)):
+                        dict(active_velocity_policy='walk'), dict(health_blockers=['joints_offline']),
+                        dict(battery_min_v=6), dict(battery_min_v=7.2), dict(enabled=True)):
             with self.subTest(changes=changes):
                 self.link.status.return_value = dict(self.board, **changes)
                 with self.assertRaises(ValueError):

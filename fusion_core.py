@@ -105,20 +105,16 @@ class TrackGuard:
         self.reference = self.previous = None
         self.blocked = None
         self.next_check = 0.
-        self.misses = 0
 
     def confirmed(self, box, now):
         self.reference = self.previous = box
         self.blocked = None
-        self.misses = 0
         self.next_check = now + tm.ID_INTERVAL
 
-    def missed(self, people, wave):
-        self.misses += 1
+    def missed(self, people):
+        # A detector miss alone cannot veto a good track.
         if people:
             self.blocked = "id-conflict"
-        elif wave and self.misses >= 2:
-            self.blocked = "id-unverified"
 
     def plausible(self, box):
         return plausible(self.previous, box, self.reference)
@@ -211,6 +207,8 @@ def catch_up(sample, detection, history, current, min_score, *, wave=False, targ
         box, _ = tracked_box(tracker, frame.image, min_score)
         if box is None or (direct and not plausible(prev, box)):
             return None, None
+    if detection.feature is None and target is None:
+        return tracker, box
     candidate = appearance(current.image, xyxy(box))
     if detection.feature is not None and appearance_distance(detection.feature, candidate) > .43:
         return None, None

@@ -2,8 +2,8 @@
 from dataclasses import dataclass
 from math import copysign, isfinite
 
-from src.gaits import DEFAULT_SPEED, Velocity
-from src.timing import CONTROL_PERIOD, OBS_MAX_AGE
+from src.gaits import DEFAULT_SPEED, Gait, Velocity
+from src.timing import CONTROL_PERIOD
 
 KP, KD, KH = .75, .10, 1.2
 CENTER, TARGET_HEIGHT, TOO_CLOSE = .10, .60, .78
@@ -45,11 +45,14 @@ def proposal(d):
 # The stateless PD above remains available for the original /sim comparison
 # and preview_box. Live, video and dashboard use the controller below.
 # Defaults used by the reference controller. Live forward speed is gait-specific.
-MAX_LINEAR, ACCEL = DEFAULT_SPEED.maximum, DEFAULT_SPEED.accel
-MAX_YAW, YAW_ACCEL = .225, .90
+MAX_LINEAR, ACCEL = Gait().far_forward(1.), DEFAULT_SPEED.start_accel
+MAX_YAW, YAW_ACCEL = .27, .90
 ALIGN_ENTER, ALIGN_EXIT = .36, .26
-RESUME_HEIGHT = .56
+RESUME_HEIGHT = .58
+NEAR_HEIGHT, FAST_HEIGHT, FAR_HEIGHT = .567, .428, .35  # KF box height / image height
 YAW_START, YAW_STOP = .10, .06
+TREND_LOOKAHEAD = .35  # seconds
+TREND_MAX_VX = .04    # m/s
 
 
 @dataclass(frozen=True)
@@ -58,10 +61,25 @@ class Decision:
     reason: str
     desired: Velocity = Velocity()
     limited: Velocity = Velocity()
+    trend_vx: float = 0.
 
 
 def approach(old, new, bound):
     return old + min(bound, max(-bound, new-old))
+
+
+def forward_speed(height, alignment, gait):
+    """Keep the close approach curve, then interpolate speeds at fixed heading."""
+    demand = (TARGET_HEIGHT - max(height, NEAR_HEIGHT)) / .10
+    near = min(gait.follow_speed.forward(demand * alignment), gait.limits[0][1])
+    if height >= NEAR_HEIGHT:
+        return near
+    fast = gait.fast_forward(alignment)
+    if height >= FAST_HEIGHT:
+        fraction = (NEAR_HEIGHT - height) / (NEAR_HEIGHT - FAST_HEIGHT)
+        return near + fraction * (fast - near)
+    fraction = min(1., (FAST_HEIGHT - height) / (FAST_HEIGHT - FAR_HEIGHT))
+    return fast + fraction * (gait.far_forward(alignment) - fast)
 
 
 class FollowController:
@@ -72,54 +90,40 @@ class FollowController:
 
     def reset(self):
         self.seen = False
-        self.first_frame = None
-        self.high_frame = -1
-        self.expired_frame = None
-        self.confirmed = self.align = self.turn = self.hold = False
+        self.start_turn = None
+        self.align = self.turn = self.hold = False
         self.brake()
 
     def brake(self):
         self.previous = Velocity()
+        self.starting = True
         self.last = None
 
-    def lost(self, frame=-1):
-        # Forget velocities and lock state, retain only the frame watermark.
-        seen, high = self.seen, max(self.high_frame, frame)
+    def lost(self):
+        seen = self.seen
         self.reset()
-        self.seen, self.high_frame = seen, high
+        self.seen = seen
 
     def step(self, target, now, gait):
         if not target.valid:
-            # A late camera frame is not a tracker loss. Brake now. Only the
-            # immediately succeeding fresh frame may keep an existing lock.
-            if target.state == 'expired' and self.confirmed and target.frame == self.high_frame:
-                self.expired_frame = target.frame
-                self.brake()
-                return Decision('LOST', target.reason)
-            self.lost(target.frame)
-            return Decision('LOST' if self.seen else 'WAIT_TARGET', target.reason)
-        if self.expired_frame is not None:
-            if target.frame == self.expired_frame:
-                return Decision('LOST', '等待新的观测帧')
-            if (target.frame != self.expired_frame+1 or target.gap_ms is None
-                    or not 0 < target.gap_ms <= OBS_MAX_AGE*1000):
-                self.lost()
-            self.expired_frame = None
-        if target.frame < self.high_frame:
             self.lost()
-            return Decision('LOST' if self.seen else 'WAIT_TARGET', '等待顺序正确的新观测')
-        if not self.confirmed:
-            if target.frame == self.high_frame:
-                return Decision('LOST' if self.seen else 'WAIT_TARGET', '等待新的观测帧')
-            if self.first_frame is None:
-                self.first_frame = self.high_frame = target.frame
-                return Decision('LOST' if self.seen else 'WAIT_TARGET', '等待第二帧有效观测')
-            self.confirmed = self.seen = True
-        self.high_frame = target.frame
-
+            return Decision('LOST' if self.seen else 'WAIT_TARGET', target.reason)
         height, e = target.height, abs(target.error)
+        # A standby box can be reused for many KF ticks. Only confirm an
+        # initial turn with a newer image on the same side of the center.
+        if not self.seen or self.start_turn is not None:
+            if e < YAW_START:
+                self.start_turn = None
+            elif self.start_turn is None or self.start_turn[1] * target.error < 0:
+                self.start_turn = (target.frame, target.error)
+            elif target.frame > self.start_turn[0]:
+                self.start_turn = None
+        self.seen = True
         self.hold = height >= (RESUME_HEIGHT if self.hold else TARGET_HEIGHT)
-        self.turn = e >= (YAW_STOP if self.turn else YAW_START)
+        if self.start_turn is not None and height < TOO_CLOSE and (self.hold or e >= ALIGN_ENTER):
+            self.brake()
+            return Decision('WAIT_TARGET', '等待下一帧确认起步转向')
+        self.turn = self.start_turn is None and e >= (YAW_STOP if self.turn else YAW_START)
         self.align = e >= (ALIGN_EXIT if self.align else ALIGN_ENTER)
         if height >= TOO_CLOSE or (self.hold and not self.turn):
             self.brake()
@@ -129,26 +133,35 @@ class FollowController:
         # Blend forward and turn. Large errors suppress forward travel.
         alignment = max(0., min(1., (ALIGN_ENTER-e)/(ALIGN_ENTER-YAW_STOP)))
         speed = gait.follow_speed
-        demand = min(1., (TARGET_HEIGHT-height) / .10) * alignment
-        forward = 0. if self.hold or self.align else min(speed.forward(demand), gait.limits[0][1])
+        forward = 0. if self.hold or self.align else forward_speed(height, alignment, gait)
+        # A shrinking KF height predicts a receding target. Look ahead only
+        # for forward speed, never for the hold/resume or steering decisions.
+        trend_vx = 0.
+        if forward and target.height_rate < 0:
+            ahead = height + target.height_rate * TREND_LOOKAHEAD
+            gain = forward_speed(ahead, alignment, gait) - forward
+            trend_vx = min(TREND_MAX_VX * alignment, max(0., gain))
+            forward += trend_vx
         yaw = 0.
         if self.turn:
             # D may slow down a turn, never reverse it while the error has the same sign.
             closing = copysign(1., target.error)*target.rate
-            size = min(MAX_YAW, max(0., .90*(e-YAW_STOP) + .075*closing))
+            size = min(MAX_YAW, max(0., 1.08*(e-YAW_STOP) + .075*closing))
             # Small pure turns can fall below the selected gait's turning threshold.
             # Ramp through the dead zone only when a correction is still required.
             if not forward and size > 0 and gait.pure_turn_deadzone:
-                size = max(gait.pure_turn_deadzone+.005, size)
+                size = max(gait.pure_turn_deadzone+.015, size)
             yaw = self.yaw_sign * copysign(size, target.error)
         desired = Velocity(forward, 0., yaw)
         dt = CONTROL_PERIOD if self.last is None else min(2*CONTROL_PERIOD, max(0., now-self.last))
         self.last = now
         # A hold, loss, unsafe board or stop preempts ramping immediately.
-        vx = 0. if not forward else approach(self.previous.vx, forward, speed.accel*dt)
+        accel = speed.start_accel if self.starting and forward > self.previous.vx else speed.accel
+        vx = 0. if not forward else approach(self.previous.vx, forward, accel*dt)
+        self.starting = not forward or (self.starting and vx < forward)
         # A sign reversal passes through an explicit zero before ramping in the other direction.
         yaw_target = 0. if self.previous.vtheta * yaw < 0. else yaw
         angular = approach(self.previous.vtheta, yaw_target, YAW_ACCEL*dt)
         self.previous = Velocity(vx, 0., angular)
         state, reason = ('FOLLOWING', '前进并修正方向' if yaw else '接近目标') if forward else ('ALIGNING', '原地对准目标')
-        return Decision(state, reason, desired, self.previous)
+        return Decision(state, reason, desired, self.previous, trend_vx)

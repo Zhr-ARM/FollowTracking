@@ -122,10 +122,10 @@ def run(output, preview):
                 if scene == 'align':
                     x = 215
                 elif scene == 'hold':
-                    x, h, raw_h = 500, 342, 390
+                    x, h, raw_h = 500, 372, 390
                 def box(height):
                     return (x-70, 300-height/2, x+70, 300+height/2) if valid else None
-                obs = dict(valid=valid, frame=frame, read_mono_s=now, processing_ms=0.,
+                obs = dict(valid=valid, source='yolo', frame=frame, read_mono_s=now, processing_ms=0.,
                            state='tracking' if valid else 'lost', target_id=1)
                 output.accept(obs, box(raw_h), box(h), (1000, 600), None)
                 output.closed.wait(1/15)

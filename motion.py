@@ -39,25 +39,59 @@ def upright(s):
     return -1.01 <= s['projected_gravity'][2] < -.91
 
 
+def voltage_issue(s):
+    """Voltage is the only telemetry warning that vetoes follow."""
+    voltage, limit = s.get('battery_min_v'), s.get('battery_low_warn_v')
+    if not all(type(v) in (int, float) and isfinite(v) and v > 0 for v in (voltage, limit)):
+        return '无法确认电池电压或低压阈值'
+    if voltage <= limit:
+        return f'电压过低 {voltage} V（阈值 {limit} V）'
+    return ''
+
+
+def robot_warnings(s):
+    """Advisory telemetry, independent of the board's fault and readiness flags."""
+    notes = []
+    errors = s.get('servo_errors')
+    if isinstance(errors, list):
+        for entry in errors:
+            if isinstance(entry, dict) and entry.get('recent'):
+                recent = entry['recent']
+                text = '、'.join(map(str, recent)) if isinstance(recent, list) else str(recent)
+                notes.append(f"舵机 {entry.get('id', '?')} {text}")
+    temp, limit = s.get('servo_max_temp_c'), s.get('servo_temp_warn_c')
+    if all(type(v) in (int, float) and isfinite(v) for v in (temp, limit)) and temp >= limit:
+        notes.append(f'舵机温度 {temp} °C')
+    drift = s.get('gyro_drift_warning')
+    if drift is True or (isinstance(drift, dict) and drift.get('drifting')):
+        notes.append('IMU 陀螺仪漂移')
+    if s.get('feedback_degraded'):
+        notes.append('关节反馈降级')
+    return notes
+
+
 def robot_issues(s, *, starting=False, require_upright=True):
     """One pass over a status snapshot. Keep an active writer's checks distinct from startup."""
     issues = []
     if (s.get('healthy') is not True or s.get('health_blockers') != [] or s.get('fault') != ''
-            or s.get('runaway_needs_neutral') is not False or s.get('feedback_degraded') is not False):
+            or s.get('runaway_needs_neutral') is not False):
         issues.append(f"板端异常 {s.get('fault') or s.get('health_blockers') or '健康状态不明'}")
+    # The runtime explicitly tolerates brief MCU-approved gaps while enabled.
+    # Admission from disarmed still requires complete feedback.
+    if s.get('feedback_degraded') is not False and not (
+            s.get('feedback_degraded') is True and s.get('enabled') is True
+            and s.get('mode') in ('neutral', 'walk') and s.get('walk_ready') is True
+            and s.get('walk_blockers') == []):
+        issues.append('板端关节反馈未就绪')
     if s.get('imu_sample_fresh') is not True:
         issues.append('IMU 数据超时')
     if s.get('run', {}).get('enabled'):
         issues.append('跑步模式已开启')
     if require_upright and not upright(s):
         issues.append('机身未直立')
-    v, temp = s.get('battery_min_v'), s.get('servo_max_temp_c')
-    def valid(value):
-        return type(value) in (int, float) and isfinite(value)
-    if not (valid(v) and valid(s.get('battery_low_warn_v')) and v > s['battery_low_warn_v']):
-        issues.append(f'电压异常 {v} V')
-    if not (valid(temp) and valid(s.get('servo_temp_warn_c')) and temp < s['servo_temp_warn_c']):
-        issues.append(f'舵机温度异常 {temp} °C')
+    low = voltage_issue(s)
+    if low:
+        issues.append(low)
     if not starting:
         return issues
     if not velocity_free(s):
@@ -70,16 +104,6 @@ def robot_issues(s, *, starting=False, require_upright=True):
                        ('service_pending', '舵机服务'), ('held_joints', '关节保持')):
         if s.get(key):
             issues.append(label + '占用中')
-    errors = s.get('servo_errors')
-    if not isinstance(errors, list):
-        issues.append('无法确认舵机告警时效')
-    else:
-        for e in errors:
-            if not isinstance(e, dict) or not isinstance(e.get('recent'), list):
-                issues.append('无法确认舵机告警时效')
-                break
-            if e['recent']:
-                issues.append(f"舵机 ID {e.get('id', '?')} 最近一秒告警 {e['recent']}")
     return issues
 
 
@@ -218,6 +242,7 @@ class MotionLoop:
         try:
             self.request('command', self.tag(body))
         except TimeoutError:
+            self.session.trace('send_timeout', attempted=body)
             # Match an overlapping GET even after a subsequent zero is accepted.
             self.history.append((monotonic(), body, False))
             raise
@@ -299,7 +324,7 @@ class MotionLoop:
         # POST may have reached the board. Only a new status can resolve it.
         now = monotonic()
         self.last_tick = None
-        self.controller.lost(TargetState.read(self.output.current(control=True)).frame)
+        self.controller.lost()
         if isinstance(exc, TimeoutError):
             self.after = now
             reason = '步态确认超时' if self.entering else '速度请求超时'
@@ -395,7 +420,7 @@ class MotionLoop:
         target = TargetState.read(self.output.current(control=True))
         decision = self.controller.step(target, now, gait)
         if not s['walk_ready'] or s['walk_blockers']:
-            self.controller.lost(target.frame)
+            self.controller.lost()
             decision = Decision('WAIT_GAIT', '步态未就绪 · ' + ', '.join(s['walk_blockers']), decision.desired)
         body = gait.normalize(decision.limited)
         if not self.session.intent()[0] or self.output.closed.is_set():
@@ -405,11 +430,6 @@ class MotionLoop:
             raise StatusExpired('下发前运控周期超时')
         if dispatch-started >= tm.STATUS_MAX_AGE:
             raise StatusExpired('下发前状态已过期')
-        if target.valid and target.age_ms/1000+dispatch-now >= tm.OBS_MAX_AGE:
-            self.controller.lost(target.frame)
-            target = TargetState(False, frame=target.frame, state='expired', age_ms=target.age_ms+1000*(dispatch-now))
-            decision = Decision('LOST', '下发前观测过期')
-            body = ZERO
         sent = None
         if self.gait is None:
             if body != ZERO:

@@ -81,6 +81,7 @@ class Handoff(TestCase):
             box=(400,300,600,700)
             o.accept(dict(frame=frame,state='tracking',target_id=1,valid=True,
                     processing_ms=2,read_mono_s=monotonic()),box,box,(1000,1000),None)
+            o.tick()
             now=monotonic()
             session.observe(state,now,now,registry([]),motion.start_blocker(state))
             monitor.latest=now,dict(state),registry([])

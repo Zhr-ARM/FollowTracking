@@ -177,7 +177,7 @@ def rate(times):
     return round((len(times) - 1) / (times[-1] - times[0]), 2) if len(times) > 1 else None
 
 
-def detect(detector, frame, confidence):
+def detect(detector, frame, confidence, with_appearance=True):
     start = monotonic()
     rgb = cv2.cvtColor(frame.image, cv2.COLOR_BGR2RGB)
     tensor, mapping = preprocess(rgb, detector.input_size)
@@ -188,7 +188,8 @@ def detect(detector, frame, confidence):
         raise ValueError(f"Expected raw COCO YOLOv8 detect output (1, 84, N), got {output.shape}")
     candidates = output[:, :, output[0, 4, :] >= confidence]
     detections = postprocess(candidates, mapping, confidence)
-    observations = [Observation(d.box, d.score, appearance(frame.image, d.box)) for d in detections]
+    observations = [Observation(d.box, d.score, appearance(frame.image, d.box) if with_appearance else None)
+                    for d in detections]
     end = monotonic()
     return observations, round((end - start) * 1000, 1), {
         "pre": (prepared - start) * 1000, "infer": (inferred - prepared) * 1000,
@@ -300,7 +301,7 @@ class OutputKalman:
     """用预测约束 NanoTrack 的输出，绝不把预测写入跟踪器或模板。
 
     x/y 表示中心，w/h 表示框尺寸。采用连续白噪声加速度模型，
-    以真实采集间隔离散化。噪声是起始经验值，可用 --kf-noise 调节。
+    跟随模式按结果到达间隔离散化。噪声是起始经验值，可用 --kf-noise 调节。
     """
     def __init__(self, noise=1.0, max_gap=tm.KF_MAX_GAP):
         self.max_gap = max_gap
@@ -336,7 +337,7 @@ class OutputKalman:
         if self.samples < 2 or self.size != (shape[1], shape[0]):
             return False
         dt = stamp - self.t
-        if not 0 < dt < min(tm.KF_COAST_TIME, tm.OBS_MAX_AGE, self.max_gap):
+        if not 0 < dt < min(tm.KF_JUMP_WINDOW, self.max_gap):
             return False
         x, y, w, h = box
         cx, cy, bw, bh = (a[0] + a[1]*dt for a in self.axes)
@@ -676,8 +677,31 @@ def prepare_models(args):
     return detector, gate
 
 
-def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
+def detect_for_follow(detector, sample, confidence, target, hint, measure, largest=False, trace=None):
+    """Deliver a matched detection even when the camera is blocked in read()."""
+    observations, elapsed, stages = detect(detector, sample, confidence, not largest)
+    if largest:
+        def area(person):
+            left, top, right, bottom = person.box
+            return (right-left) * (bottom-top)
+        match = max(observations, key=area, default=None)
+    else:
+        match = match_target(observations, target, hint, sample.image.shape)
+    if match is not None:
+        measure('yolo', sample, match.box)
+    if trace:
+        trace('yolo', frame=sample.number, ms=elapsed, count=len(observations),
+              box=list(map(int, match.box)) if match is not None else None,
+              score=round(float(match.score), 3) if match is not None else None,
+              candidates=[[*map(int, o.box), round(float(o.score), 3)] for o in observations[:8]])
+    return observations, elapsed, stages, match
+
+
+def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview, measure=None,
+        switch_tracking=None, trace=None):
     calibration = MoziBearing(args.mozi_intrinsics) if args.mozi_intrinsics else None
+    # Standalone main_predict retains its original --no-wave selection.
+    largest = measure is not None and args.no_wave
     verified_at = last_output_state = None
     next_output = 0.0
     inference = getattr(args, 'cpu_plan', {}).get('inference')
@@ -694,7 +718,7 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
     guard = TrackGuard()
     skipped_jump = False
     wave_selected_at = None
-    smoother = None if args.no_kalman else OutputKalman(args.kf_noise, kf_gap)
+    smoother = None if args.no_kalman or measure is not None else OutputKalman(args.kf_noise, kf_gap)
     # 仅在推理期间保存稀疏的回放帧。淘汰旧图像不影响目标或追踪器。
     history = deque(maxlen=18)
     live_times, detection_times = deque(maxlen=25), deque(maxlen=6)
@@ -725,7 +749,7 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                     if not count:
                         raise RuntimeError("No frame from video")
                     break
-                # 暂时取不到图时继续读，运控独立检查最后一帧的时间。
+                # 暂时取不到图时继续读，KF 独立发布，不等待相机。
                 sleep(1 / (args.camera_fps or 30))
                 continue
             # 保留传感器视场，在旋转和追踪之前缩小，降低访存和预览开销。
@@ -740,6 +764,23 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                 print(f"Input: {image.shape[1]}x{image.shape[0]}, "
                       f"source={args.video or args.camera_backend}, rotate={args.rotate}, model={args.model}", flush=True)
             perf.add("read", (frame.time - start) * 1000)
+            # Switch only between jobs. Discard the completed job, its replay
+            # frames and the old tracker before accepting a new target.
+            if switch_tracking and (future is None or future.done()):
+                mode = switch_tracking()
+                if mode is not None:
+                    largest = args.no_wave = mode == 'largest'
+                    future = sample = hint = target = tracker = None
+                    verified_at = wave_selected_at = last_yolo_frame = None
+                    guard = TrackGuard()
+                    skipped_jump = False
+                    history.clear()
+                    if preview is not None:
+                        with preview.lock:
+                            preview.frames.pop('yolo', None)
+                    gate = None if largest else build_gate(args)
+                    next_detect = 0.
+                    last_action = 'waiting'
             if future is not None and (not history or frame.time - history[-1].time >= tm.HISTORY_INTERVAL):
                 history.append(frame)
                 perf.peak_bytes = max(perf.peak_bytes, sum(f.image.nbytes for f in history))
@@ -758,18 +799,27 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                     next_detect = 0.
                     guard.next_check = 0.
                     kf_miss = True
-                else:
+                elif not largest:
                     # Suppress one bad scale reading without changing the native
                     # tracker. A second jump or any identity conflict stays blocked.
-                    if (not guard.blocked and not skipped_jump and smoother is not None
-                            and not guard.plausible(box)
-                            and smoother.near_prediction(box, frame.time, image.shape)
+                    if (not guard.blocked and not skipped_jump and not guard.plausible(box)
+                            and (measure is not None or (smoother is not None
+                                 and smoother.near_prediction(box, frame.time, image.shape)))
                             and guard.matches(target, frame, box)):
                         skipped_jump = kf_miss = True
                         guard.next_check = 0.
                     else:
                         guard.check(target, frame, box)
                         skipped_jump = False
+
+            # Publish the actual track before detector replay or template repair.
+            # Replay of an old detection must not count as a second measurement.
+            accepted = box is not None and not guard.blocked and not kf_miss
+            if measure is not None and accepted:
+                measure('track', frame, xyxy(box), track_ms)
+            if trace and tracker is not None:
+                trace('nanotrack', frame=count, ms=track_ms, box=preview_box, score=score,
+                      accepted=accepted, blocked=guard.blocked or None)
 
             if future is not None and future.done():
                 age = monotonic() - sample.time
@@ -788,10 +838,20 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                         b, conf, _ = chosen
                         wave_selected_at = monotonic()
                         target = Observation(b, conf, appearance(sample.image, b)).lock()
+                        if measure is not None:
+                            measure('yolo', sample, b)
                         print("Wave locked: ID 1. Pose inference stopped.", flush=True)
+                    if trace:
+                        trace('pose', frame=sample.number, ms=yolo_ms, count=len(found), action=last_action,
+                              box=list(map(int, chosen[0])) if chosen is not None else None)
                     match = target
                 else:
-                    observations, yolo_ms, stages = future.result()
+                    if measure is None:
+                        observations, yolo_ms, stages = future.result()
+                        match = match_target(observations, target, None if guard.blocked else hint,
+                                             sample.image.shape)
+                    else:
+                        observations, yolo_ms, stages, match = future.result()
                     detection_times.append(monotonic())
                     perf.yolos += 1
                     perf.add("age", age * 1000)
@@ -800,9 +860,8 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                         perf.add(key, value)
                     if guard.blocked:
                         hint = None
-                    match = match_target(observations, target, hint, sample.image.shape)
                     if target is not None and match is None:
-                        guard.missed(observations, wave=not args.no_wave)
+                        guard.missed(observations)
                     boxes = [[1 if obs is match else -(i+1), *obs.box, round(obs.score, 2)]
                              for i, obs in enumerate(observations)]
                     last_action = "yolo-miss" if target else "waiting"
@@ -821,11 +880,17 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                 # Keep the NanoTrack instance for preview; only verified boxes reach KF.
                 if match is not None:
                     gate = None
+                    if largest:
+                        target = match
+                    elif target is None and measure is not None:
+                        # Keep the same person even when tracker initialization fails.
+                        target = match.lock()
                     overlap = box_iou(hint, match.box) if hint else 0.
                     if box is None or overlap < .18:
                         before_replay = monotonic()
                         trial, recovered = catch_up(sample, match, history, frame,
-                                                    args.min_track_score, wave=selecting, target=target)
+                                                    args.min_track_score, wave=selecting,
+                                                    target=None if largest else target)
                         perf.add("catch_up", (monotonic() - before_replay) * 1000)
                         if trial is not None:
                             tracker, box = trial, recovered
@@ -837,12 +902,15 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                                 wave_selected_at = None
                         else:
                             last_action = "catch-up-miss"
-                            guard.blocked = last_action
+                            if largest:
+                                tracker = box = None
+                            else:
+                                guard.blocked = last_action
                             if box is None:
                                 next_detect = 0.
                     elif overlap < .78:
                         adjusted = warp_box(match.box, hint, xyxy(box), image.shape)
-                        if adjusted is not None and guard.matches(target, frame, adjusted):
+                        if adjusted is not None and (largest or guard.matches(target, frame, adjusted)):
                             tracker, box = start_tracker(image, adjusted), adjusted
                             repairs += 1
                             restart_filter = True
@@ -851,17 +919,18 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                             guard.blocked = last_action = "id-correction-rejected"
                     else:
                         last_action = "yolo-confirm"
-                        if not guard.matches(target, frame, box):
+                        if not largest and not guard.matches(target, frame, box):
                             guard.blocked = last_action = "id-confirm-rejected"
 
                     if restart_filter or last_action == "yolo-confirm":
-                        if target is None or target.feature is None:
-                            target = match.lock()
-                        else:
-                            target.confirm(match, trusted=last_action == "yolo-confirm" and len(boxes) == 1)
+                        if not largest:
+                            if target is None or target.feature is None:
+                                target = match.lock()
+                            else:
+                                target.confirm(match, trusted=last_action == "yolo-confirm" and len(boxes) == 1)
                         guard.confirmed(box, frame.time)
                         verified_at = sample.time
-                        next_detect = sample.time + args.locked_interval
+                        next_detect = sample.time + (args.interval if largest else args.locked_interval)
                 if guard.blocked:
                     last_action = guard.blocked
                 perf.event(last_action)
@@ -877,8 +946,13 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                     future = pool.submit(gate.infer, sample)
                     interval = 1 / args.pose_fps
                 else:
-                    future = pool.submit(detect, detector, sample, args.confidence)
-                    interval = args.locked_interval if box is not None else args.interval
+                    if measure is None:
+                        future = pool.submit(detect, detector, sample, args.confidence)
+                    else:
+                        # Only this thread changes target, after this future completes.
+                        future = pool.submit(detect_for_follow, detector, sample, args.confidence,
+                                             target, hint, measure, largest, trace)
+                    interval = args.locked_interval if box is not None and not largest else args.interval
                 next_detect = frame.time + interval
             if guard.blocked:
                 last_action = guard.blocked
@@ -915,7 +989,7 @@ def run(args, on_result=None, kf_gap=tm.KF_MAX_GAP, preview_class=Preview):
                     motion = tuple((float(a[0]), float(a[1])) for a in smoother.axes)
                 obs.update(read_ms=round((frame.time-start)*1000, 1), track_ms=track_ms)
                 on_result(obs, raw_box, output_box, (image.shape[1], image.shape[0]), motion)
-            elif obs["state"] != last_output_state or output_time >= next_output:
+            elif measure is None and (obs["state"] != last_output_state or output_time >= next_output):
                 print_follow(obs)
                 last_output_state = obs["state"]
                 next_output = output_time + (1 / args.follow_hz if args.follow_hz else 0.)
@@ -1008,7 +1082,7 @@ def argument_parser(description=__doc__):
     parser.add_argument("--trace-boxes", action="store_true",
                         help="Print raw and output xyxy per frame, including headless. Costs I/O.")
     parser.add_argument("--pose-model", type=Path, default=MODELS / "yolov8n-pose_u8s8_conv_qdq.onnx")
-    parser.add_argument("--no-wave", action="store_true", help="Original leftmost target selection")
+    parser.add_argument("--no-wave", action="store_true", help="Skip waving. follow.py selects the largest person, standalone selects leftmost.")
     parser.add_argument("--pose-fps", "--wave-hz", type=float, default=tm.POSE_HZ, help="Maximum sampling rate while selecting")
     parser.add_argument("--wave-span", type=float, default=.25, help="Min movement in shoulder widths")
     parser.add_argument("--wave-gap", type=float,

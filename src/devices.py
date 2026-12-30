@@ -5,10 +5,10 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock, Thread
 from time import monotonic
 
-from motion import robot_issues, upright
+from motion import robot_issues, robot_warnings, upright, voltage_issue
 from src.gaits import DEFAULT, registry, velocity_free
 from src.robot_link import NotListening, RobotLink
-from src.timing import OBS_MAX_AGE, STATUS_MAX_AGE
+from src.timing import KF_LOST_AFTER, STATUS_MAX_AGE
 
 
 class Rehearsal:
@@ -150,9 +150,6 @@ def timeout_detail(view):
         if '状态' in reason:
             return '运控状态 · ' + reason
         return '跟随控制 · ' + reason
-    timing = view.get('timing') or {}
-    if timing.get('state') == 'expired':
-        return '视觉观测已过期'
     status_age = (view.get('signals') or {}).get('status_age_ms')
     if (view.get('status_stale') and not view.get('motion_exited')
             and isinstance(status_age, (int, float)) and status_age >= STATUS_MAX_AGE * 1000):
@@ -238,6 +235,7 @@ def sample(link, *, event_future=None):
                              watchdog_stop=watchdog, neutral_remaining_s=status.get('neutral_remaining_s'),
                              ready=status.get('walk_ready') is True and status.get('walk_blockers') == [],
                              blockers=status.get('walk_blockers', []),
+                             warnings=robot_warnings(status), voltage_issue=voltage_issue(status),
                              battery=status.get('battery_min_v'), temperature=status.get('servo_max_temp_c'),
                              rtt_ms=round(1000*(monotonic()-start), 1))
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -259,8 +257,8 @@ def sample(link, *, event_future=None):
         # The latest vision frame and the frame used by this speed decision can differ.
         view['vision_input'] = {k:event.get(k) for k in (
             'frame','valid','state','age_ms','raw_height','height_ratio','ex_left','vx_px_s','size')}
-        view['timing'] = {k:event.get(k) for k in ('state', 'age_ms', 'gap_ms', 'processing_ms')}
-        view['timing'].update(obs_limit_ms=round(OBS_MAX_AGE*1000), status_limit_ms=round(STATUS_MAX_AGE*1000))
+        view['timing'] = {k:event.get(k) for k in ('state', 'age_ms', 'silence_ms', 'gap_ms', 'processing_ms')}
+        view['timing'].update(loss_ms=round(KF_LOST_AFTER*1000), status_limit_ms=round(STATUS_MAX_AGE*1000))
         if control:
             supported = {g['name']:g.get('follow_max_vx') for g in m.get('gaits', ()) if not g.get('unavailable')}
             for gait in view['gaits']:
@@ -272,13 +270,13 @@ def sample(link, *, event_future=None):
                         and m['running'] is False and m['stopping'] is False)
             ready = (idle and m.get('reselect') is not True and b['mode'] == 'neutral'
                      and b['enabled'] is True and b['healthy'] is True
-                     and b['ready'] and not b['fault'] and not b['health_blockers']
+                     and b['ready'] and not b['fault'] and not b['health_blockers'] and not b['voltage_issue']
                      and velocity_free(status) and m.get('can_start') is True)
             standby = m.get('standby') is True
             view['motion_exited'] = event.get('motion_exited') is True
             view['yaw_sign'] = m.get('yaw_sign')
             view['status_stale'] = bool(m.get('status_stale'))
-            view['start_blocker'] = m.get('start_blocker') or ''
+            view['start_blocker'] = (b or {}).get('voltage_issue') or m.get('start_blocker') or ''
             view['reselect'] = m.get('reselect') is True
             if 'performance' in view:
                 view['performance'].update(follow_cycle=m.get('cycle'), follow_gap=m.get('gap'))

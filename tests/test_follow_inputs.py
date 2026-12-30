@@ -7,14 +7,14 @@ from src.gaits import AXES, registry
 
 class Inputs(unittest.TestCase):
     def test_age_keeps_control_precision(self):
-        obs = dict(frame=42, read_mono_s=0., processing_ms=1, valid=True, target_id=1, state='tracking')
+        obs = dict(frame=42, read_mono_s=0., received_at=0., source="track", processing_ms=1, valid=True, target_id=1, state='tracking')
         box = (10, 10, 30, 30)
         sample = obs, box, box, (60, 80), None, 15
-        data = estimate(sample, .49996, .1)
-        self.assertEqual(round(data['age_ms'], 1), 500.)
+        data = estimate(sample, 1.99996, .1)
+        self.assertEqual(round(data['age_ms'], 1), 2000.)
         self.assertTrue(TargetState.read(data).valid)
-        self.assertFalse(TargetState.read(estimate(sample, .5, .1)).valid)
-        self.assertFalse(TargetState.read(dict(data, age_ms=float('inf'))).valid)
+        self.assertFalse(TargetState.read(estimate(sample, 2., .1)).valid)
+        self.assertTrue(TargetState.read(dict(data, age_ms=90000)).valid)
 
     def test_velocity_cache_invalidates_in_place(self):
         limits = {axis: [-1., 1.] for axis in AXES}

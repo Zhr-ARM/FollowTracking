@@ -97,12 +97,12 @@ class Identity(unittest.TestCase):
         g.check(self.person, vision.Frame(2, .8, self.image), self.box)
         self.assertTrue(g.blocked)
         g.confirmed(self.box, .9)
-        g.missed([], True)
+        g.missed([])
         self.assertFalse(g.blocked)
-        g.missed([], True)
-        self.assertEqual(g.blocked, 'id-unverified')
+        g.missed([])
+        self.assertIsNone(g.blocked)
         g.confirmed(self.box, 1.)
-        g.missed([self.other], True)
+        g.missed([self.other])
         self.assertEqual(g.blocked, 'id-conflict')
 
     def test_quick_handoff_and_replay_fallback(self):
@@ -130,4 +130,4 @@ class Scheduling(unittest.TestCase):
             with patch.object(a, k, v):
                 self.assertIsNone(pose_helper(a))
         self.assertEqual((tm.CONTROL_PERIOD, tm.KF_OUTPUT_HZ, tm.YOLO_LOCKED_INTERVAL), (.05, 20, 1.7))
-        self.assertEqual((tm.STATUS_MAX_AGE, tm.OBS_MAX_AGE, tm.CONTROL_MAX_GAP), (.25, .5, .25))
+        self.assertEqual((tm.STATUS_MAX_AGE, tm.KF_LOST_AFTER, tm.CONTROL_MAX_GAP), (.25, 2., .25))
